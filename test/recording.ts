@@ -41,6 +41,8 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
   readonly systemPrompt?: string | undefined
   readonly appendSystemPrompt?: ReadonlyArray<string> | undefined
   readonly extensionFactories?: ReadonlyArray<ExtensionFactory> | undefined
+  readonly additionalExtensionPaths?: ReadonlyArray<string> | undefined
+  readonly flags?: ReadonlyArray<readonly [string, boolean | string]> | undefined
   readonly agentsFiles?: ReadonlyArray<{ path: string; content: string }> | undefined
   readonly skills?: ReadonlyArray<Skill> | undefined
   readonly tools?: ReadonlyArray<string> | undefined
@@ -59,7 +61,9 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
   const pi = <A>(phase: string, run: () => Promise<A>) =>
     Effect.acquireUseRelease(
       Effect.sync(() =>
+        // Freehand uses the OS temp directory for in-memory sessions.
         vi.stubEnv("HOME", agentDir).stubEnv("PI_CODING_AGENT_DIR", agentDir).stubEnv("PI_OFFLINE", "1")
+          .stubEnv("TMPDIR", agentDir).stubEnv("TEMP", agentDir).stubEnv("TMP", agentDir)
       ),
       () => Effect.tryPromise({ try: run, catch: () => new RecordingError({ phase }) }),
       () => Effect.sync(() => vi.unstubAllEnvs())
@@ -76,6 +80,7 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
     noPromptTemplates: true,
     noThemes: true,
     extensionFactories: [...options.extensionFactories ?? []],
+    additionalExtensionPaths: [...options.additionalExtensionPaths ?? []],
     skillsOverride: () => ({ skills: [...options.skills ?? []], diagnostics: [] }),
     agentsFilesOverride: () => ({ agentsFiles: [...options.agentsFiles ?? []] }),
     ...(options.systemPrompt === undefined ? {} : { systemPrompt: options.systemPrompt }),
@@ -138,6 +143,7 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
     yield* pi("shutdown", () => session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }))
     yield* check
   })))
+  for (const [name, value] of options.flags ?? []) session.extensionRunner.setFlagValue(name, value)
   yield* pi("bind", () => session.bindExtensions({
     mode: "print",
     onError: ({ event, error }) => {

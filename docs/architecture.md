@@ -15,3 +15,9 @@ Use native TypeScript source loaded by Pi. Type-check with the native TypeScript
 Compose actual dependencies with `Context.Service` and `Layer`. Keep execution of the Effect runtime at the adapter, not inside domain logic. Bridge promises only where Pi requires them. Test pure decisions with table-driven inputs and service behavior with test layers. Add a real Pi integration harness with a recording provider and synthetic data so CI needs no model credentials. Confirm API names against installed v4 declarations.
 
 Freehand remains external. The capability adapter should let a future integrated backend supply the same facts without changing policy semantics. Do not design a general plugin framework before a second implementation exists.
+
+## Pi 1.12.0 and Freehand 0.1.0: request boundary
+
+The real-extension spike in `test/freehand.test.ts` pins Freehand `1c20dc9` for development only. On the first request, a `before_agent_start` probe sees the structured `freehand` section only if Freehand runs first. Registration and the presence of `freehand-off` aren't evidence of activation. The public `context_with_system` hook sees the replayed section in **both** active orders, but not with the extension off or absent. Reloading with Freehand disabled removes it. Do not inspect sidecars for activation.
+
+Decision: use `before_agent_start` to respect existing prompts and select a safe, meter-free `customPrompt`. For each provider request, use `context_with_system` to confirm capability from the current structured sections, not a previous turn. Upgrade only an owned preamble and project the policy onto a request copy. Leave stored system messages, tool deltas and peer content intact. This means Pi's durable base can differ from the provider preamble. Pi applies forced replacements after this hook, and later extensions can still change the request. Inspection can describe Latitude's own decision, not guarantee final delivery.
