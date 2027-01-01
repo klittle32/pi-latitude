@@ -49,17 +49,21 @@ export class Status
 export const makeLifetime = Effect.fn("Latitude.makeLifetime")(function*(layer: Layer.Layer<Assets, StartupError>) {
   const active = yield* Ref.make(Option.none<ManagedRuntime.ManagedRuntime<Assets | Status, StartupError>>())
   const gate = yield* Semaphore.make(1)
-  const close = Effect.gen(function*() {
+  const close = Effect.uninterruptible(Effect.gen(function*() {
     const previous = yield* Ref.getAndSet(active, Option.none())
     if (Option.isSome(previous)) yield* previous.value.disposeEffect
-  })
-  const start = Effect.gen(function*() {
-    yield* close
-    const runtime = ManagedRuntime.make(Layer.merge(layer, Status.layer))
-    // ManagedRuntime caches failed builds too. Only publish a fully initialized session.
-    yield* runtime.contextEffect.pipe(Effect.onError(() => runtime.disposeEffect))
-    yield* Ref.set(active, Option.some(runtime))
-  })
+  }))
+  const start = Effect.andThen(
+    close,
+    Effect.uninterruptibleMask((restore) => {
+      const runtime = ManagedRuntime.make(Layer.merge(layer, Status.layer))
+      // Only the build wait is interruptible. Until publication, startup owns disposal.
+      return restore(runtime.contextEffect).pipe(
+        Effect.onError(() => runtime.disposeEffect),
+        Effect.andThen(Ref.set(active, Option.some(runtime)))
+      )
+    })
+  )
   const use = <A>(action: Effect.Effect<A, never, Assets | Status>) =>
     gate.withPermit(Effect.gen(function*() {
       const current = yield* Ref.get(active)
