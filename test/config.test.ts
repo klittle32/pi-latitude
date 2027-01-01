@@ -3,7 +3,8 @@ import { Config, ConfigProvider, Effect } from "effect"
 import { select, type Selection } from "../src/config.ts"
 
 const implicit: Selection = { _tag: "Enabled", profile: "latitude", source: "implicit" }
-const invalid: Selection = { _tag: "Invalid" }
+const invalid: Selection = { _tag: "Invalid", flag: "latitude-profile" }
+const malformedOff: Selection = { _tag: "Invalid", flag: "latitude-off" }
 const off: Selection = { _tag: "Off" }
 const cases: Array<[string, unknown, unknown, Selection]> = [
   ["omitted flags", undefined, undefined, implicit],
@@ -18,9 +19,10 @@ const cases: Array<[string, unknown, unknown, Selection]> = [
   ["null profile", false, null, invalid],
   ["boolean profile", undefined, true, invalid],
   ["array profile", undefined, ["latitude"], invalid],
-  ["null off", null, "latitude", invalid],
-  ["string off", "true", "default", invalid],
-  ["numeric off", 0, undefined, invalid],
+  ["null off", null, "latitude", malformedOff],
+  ["string off", "true", "default", malformedOff],
+  ["numeric off", 0, undefined, malformedOff],
+  ["malformed off beats invalid profile", "false", "other", malformedOff],
   ["off alone", true, undefined, off],
   ["off beats valid profile", true, "default", off],
   ["off beats unknown profile", true, "invalid", off],

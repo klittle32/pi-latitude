@@ -103,6 +103,36 @@ layer(NodeServices.layer)("Latitude inspection", (it) => {
       }))
   }
 
+  it.effect("reports a malformed SDK off flag without echoing it or changing the prompt", () =>
+    Effect.gen(function*() {
+      const path = yield* Path.Path
+      const additionalExtensionPaths = [path.resolve("node_modules/pi-freehand-memory/src/index.ts")]
+      const malformed = `${marker}off`
+      const control = yield* openRecording({ additionalExtensionPaths, extensionFactories: [peer] }).pipe(
+        Effect.flatMap((stock) => stock.prompt(`${marker}user`)),
+        Effect.scoped
+      )
+      const fixture = yield* openRecording({
+        additionalExtensionPaths,
+        extensionFactories: [peer, latitude],
+        flags: [["latitude-off", malformed]],
+        expectedStartupError: "Invalid --latitude-off. Use a boolean or omit the flag."
+      })
+      assert.isTrue(fixture.session.extensionRunner.getFlagValues().get("latitude-off") === malformed)
+      const before = yield* inspect(fixture)
+      const request = yield* fixture.prompt(`${marker}user`)
+      assert.isTrue(request.sections.freehand !== undefined, "Freehand not active")
+      assert.isTrue(request.sections.preamble === control.sections.preamble, "base prompt changed")
+      assert.isTrue(request.sections.latitude_policy === undefined, "unexpected policy")
+      const after = yield* inspect(fixture)
+      for (const result of [before, after]) {
+        assert.isTrue(/Enabled: no\nRequested: Invalid\nEffective: unchanged\nSource: flag/.test(result.status))
+        for (const text of [result.status, result.prompt, result.policy]) {
+          assert.isTrue(String.includes(text, "invalid --latitude-off; use a boolean or omit the flag"))
+        }
+      }
+    }))
+
   for (const off of [true, false]) {
     it.effect(`explains ${off ? "opt-out" : "invalid profile"} without echoing raw flags`, () =>
       Effect.gen(function*() {

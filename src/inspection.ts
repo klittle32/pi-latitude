@@ -22,7 +22,10 @@ export const inspect = (args: string, choice: Selection, session?: {
   const command = Str.trim(args)
   const reason = Match.value(choice).pipe(
     Match.tag("Off", () => "disabled by --latitude-off"),
-    Match.tag("Invalid", () => "invalid profile; use latitude or default"),
+    Match.tag("Invalid", ({ flag }) =>
+      flag === "latitude-off"
+        ? "invalid --latitude-off; use a boolean or omit the flag"
+        : "invalid profile; use latitude or default"),
     Match.tag(
       "Enabled",
       () => session === undefined ? "startup failed; reinstall Latitude and reload Pi" : explain(session.run)
