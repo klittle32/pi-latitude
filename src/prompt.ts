@@ -1,15 +1,16 @@
 import { String as Str } from "effect"
+import type { Profile } from "./config.ts"
 
-export type Base = "forced" | "custom" | "latitude"
+export type Base = "forced" | "custom" | Profile
 
 // Empty values are still explicit choices even when Pi renders its stock prose.
 export const selectBase = (options: {
   readonly forceSystemPrompt?: string | undefined
   readonly customPrompt?: string | undefined
-}): Base => {
+}, profile: Profile = "latitude"): Base => {
   if (options.forceSystemPrompt !== undefined) return "forced"
   if (options.customPrompt !== undefined) return "custom"
-  return "latitude"
+  return profile
 }
 
 const meterParagraph = /^The resource meter reports [^\r\n]+\.\r?\n\r?\n/m

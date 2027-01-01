@@ -35,8 +35,12 @@ export const project = (messages: Messages, base: Run["base"], assets: Assets["S
   const sections = current?.sections
   const memory = capability(sections?.freehand)
   const skipped: Run = { base, memory, policy: "skipped" }
-  if (current === undefined || sections === undefined || base !== "latitude") return { status: skipped }
-  if (sections.preamble !== baseText(assets.prompt, false)) return { status: { ...skipped, base: "custom" } }
+  if (current === undefined || sections === undefined || (base !== "latitude" && base !== "default")) {
+    return { status: skipped }
+  }
+  if (base === "latitude" ? sections.preamble !== baseText(assets.prompt, false) : sections.rules === undefined) {
+    return { status: { ...skipped, base: "custom" } }
+  }
   if (memory !== "active") return { status: skipped }
 
   const policy = decidePolicy(assets.policy, sections, contentText(current.content))
@@ -49,7 +53,7 @@ export const project = (messages: Messages, base: Run["base"], assets: Assets["S
   const target = Option.getOrElse(slot, () => preamble.value)
   const projected = Arr.map(messages, (message) => {
     if (message.role !== "system") return message
-    const replace = message === preamble.value
+    const replace = base === "latitude" && message === preamble.value
     const inject = message === target && policy === "inject"
     if (!replace && !inject) return message
     return {
