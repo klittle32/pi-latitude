@@ -4,69 +4,12 @@ const COMMENT_LINE_DIRECTIVE =
   /(?:^|\n)\s*(?:\*\s*)?(oxlint-disable(?:-next-line|-line)?|eslint-disable(?:-next-line|-line)?|@effect-diagnostics(?:-next-line)?|@ts-expect-error|@ts-ignore|@ts-nocheck)/g
 
 const RULES_FORBIDDEN_INLINE = [
-  "effecttsgo/abort-controller-in-effect",
-  "effecttsgo/async-function",
-  "effecttsgo/crypto-random-uuid-in-effect",
-  "effecttsgo/crypto-random-uuid",
-  "effecttsgo/extends-native-error",
-  "effecttsgo/global-console-in-effect",
-  "effecttsgo/global-console",
-  "effecttsgo/global-date-in-effect",
-  "effecttsgo/global-date",
-  "effecttsgo/global-fetch-in-effect",
-  "effecttsgo/global-fetch",
-  "effecttsgo/global-json-in-effect",
-  "effecttsgo/global-json",
-  "effecttsgo/global-random-in-effect",
-  "effecttsgo/global-random",
-  "effecttsgo/global-timers-in-effect",
-  "effecttsgo/global-timers",
-  "effecttsgo/instance-of-schema",
-  "effecttsgo/new-promise",
-  "effecttsgo/node-builtin-import",
-  "effecttsgo/prefer-effect-array",
-  "effecttsgo/prefer-effect-number",
-  "effecttsgo/prefer-effect-record",
-  "effecttsgo/prefer-effect-string",
-  "effecttsgo/process-env-in-effect",
-  "effecttsgo/process-env",
-  "effecttsgo/promise-all-in-effect",
-  "effecttsgo/promise-race-in-effect",
-  "effecttsgo/schema-sync",
-  "effecttsgo/try-catch-in-effect-gen"
-]
-
-const DIAGNOSTICS_FORBIDDEN_INLINE = [
-  "abortControllerInEffect",
-  "asyncFunction",
-  "cryptoRandomUUIDInEffect",
-  "cryptoRandomUUID",
-  "extendsNativeError",
-  "globalConsoleInEffect",
-  "globalConsole",
-  "globalDateInEffect",
-  "globalDate",
-  "globalFetchInEffect",
-  "globalFetch",
-  "globalJsonInEffect",
-  "globalJson",
-  "globalRandomInEffect",
-  "globalRandom",
-  "globalTimersInEffect",
-  "globalTimers",
-  "instanceOfSchema",
-  "newPromise",
-  "nodeBuiltinImport",
-  "preferEffectArray",
-  "preferEffectNumber",
-  "preferEffectRecord",
-  "preferEffectString",
-  "processEnvInEffect",
-  "processEnv",
-  "promiseAllInEffect",
-  "promiseRaceInEffect",
-  "schemaSync",
-  "tryCatchInEffectGen"
+  "effecttsgo/",
+  "no-unsafe-type-assertion",
+  "no-explicit-any",
+  "no-non-null-assertion",
+  "no-restricted-globals",
+  "no-restricted-properties"
 ]
 
 export interface SuppressionProblem {
@@ -233,8 +176,7 @@ export const commentSpans = (source: string): Array<CommentSpan> => {
 const hasReason = (text: string) => /[A-Za-z]{3,}/.test(text)
 
 const namesForbiddenInlineRule = (rules: string) =>
-  Arr.some(RULES_FORBIDDEN_INLINE, (rule) => Str.includes(rules, rule)) ||
-  Arr.some(DIAGNOSTICS_FORBIDDEN_INLINE, (name) => new RegExp(`\\b${name}\\b`).test(rules))
+  Arr.some(RULES_FORBIDDEN_INLINE, (rule) => Str.includes(rules, rule))
 
 export const suppressionProblems = (source: string): Array<SuppressionProblem> => {
   const problems: Array<SuppressionProblem> = []
@@ -257,7 +199,13 @@ export const suppressionProblems = (source: string): Array<SuppressionProblem> =
       const namedRules = Str.trim(rules)
       const blanket = namedRules === "" || namedRules === "*" || /(^|[\s,])\*(?::[A-Za-z]+)?\b/.test(namedRules)
 
-      if (!typescriptDirective && (blanket || namesForbiddenInlineRule(rules))) {
+      if (directive === "@ts-nocheck" || directive === "@ts-ignore") {
+        problems.push({ line: comment.line, message: `${directive} bypasses native checking` })
+        continue
+      }
+      if (
+        !typescriptDirective && (blanket || Str.startsWith(directive, "@effect-") || namesForbiddenInlineRule(rules))
+      ) {
         problems.push({
           line: comment.line,
           message:

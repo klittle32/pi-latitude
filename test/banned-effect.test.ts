@@ -76,6 +76,24 @@ describe("banned Effect slips", () => {
     assert.include(messages, "try/catch")
   })
 
+  it("rejects direct and aliased Promise calls but permits a host bridge", () => {
+    for (const sample of [
+      "export const value = Promise.resolve(1)",
+      "const P = globalThis.Promise; export const wait = P[\"all\"]([])",
+      "const { race: first } = Promise; export const wait = first([])"
+    ]) {
+      assert.isNotEmpty(problemsFor(sample), sample)
+    }
+    assert.deepStrictEqual(problemsFor("export const run = Effect.promise(() => host.run())"), [])
+  })
+
+  it("rejects top-level await and ordinary exception control flow", () => {
+    assert.isNotEmpty(problemsFor("export const value = await host.run()"))
+    assert.isNotEmpty(problemsFor("export const nested = [await host.run()]"))
+    assert.deepStrictEqual(problemsFor("export const content = \"await\"; export const run = Fiber.await(fiber)"), [])
+    assert.isNotEmpty(problemsFor("export function run() { try { work() } catch { recover() } }"))
+  })
+
   it("rejects direct environment capture and Node HTTP imports", () => {
     assert.isNotEmpty(problemsFor("export const host = { env: process.env }"))
     assert.isNotEmpty(problemsFor("import { createServer } from \"node:http\""))

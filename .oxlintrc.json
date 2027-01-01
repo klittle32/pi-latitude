@@ -62,6 +62,16 @@
     "typescript/no-import-type-side-effects": "error",
     "import/no-duplicates": "error",
     "eslint/no-console": "error",
+    "eslint/no-restricted-globals": [
+      "error",
+      { "name": "Promise", "message": "Use Effect constructors or bridge host calls with Effect.tryPromise." },
+      { "name": "process", "message": "Use Config, Console or platform services." }
+    ],
+    "eslint/no-restricted-properties": [
+      "error",
+      { "object": "globalThis", "property": "Promise" },
+      { "object": "globalThis", "property": "process" }
+    ],
     "eslint/require-yield": "off",
     "eslint/no-shadow": "off",
     "unicorn/consistent-function-scoping": "off",

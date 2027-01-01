@@ -311,7 +311,7 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
       report(peek().line, "async function is banned. Use Effect.gen or Effect.fn.")
       eat("async")
     }
-    if (at("await")) eat("await")
+    if (peek().kind === "id" && at("await")) eat("await")
     if (at("new")) {
       const line = eat("new").line
       const constructed = parsePostfix(scope, parsePrimary(scope), true)
@@ -526,7 +526,9 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
         report(line, `${called} is banned. Use Schema.fromJsonString.`)
       } else if (denoted.parts[0] === "console") report(line, "console is banned. Use Effect.log.")
       else if (called === "Math.random") report(line, "Math.random is banned. Use Random.")
-      else if (called === "Date.now") report(line, "Date.now is banned. Use Clock or DateTime.")
+      else if (denoted.parts[0] === "Promise") {
+        report(line, `${called} is banned. Use Effect constructors and concurrency combinators.`)
+      } else if (called === "Date.now") report(line, "Date.now is banned. Use Clock or DateTime.")
       else if (called === "setTimeout" || called === "setInterval") {
         report(line, `${called} is banned. Use Effect.sleep or Schedule.`)
       } else if (called === "crypto.randomUUID") report(line, "crypto.randomUUID is banned. Use SecureRandom.")
@@ -734,9 +736,7 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
       return
     }
     if (at("try")) {
-      if (generator) {
-        report(peek().line, "try/catch inside an Effect generator is banned. Use Effect.try or Effect.catch.")
-      }
+      report(peek().line, "try/catch is banned. Use Effect.try or Effect.catch.")
       eat("try")
       parseBlock(scope, false)
       if (at("catch")) {
@@ -835,6 +835,13 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
   }
 
   const root = new Scope()
+  for (const [index, token] of tokens.entries()) {
+    if (token.kind !== "id" || token.text !== "await") continue
+    const previous = tokens[index - 1]?.text
+    if (previous !== "." && previous !== "?." && tokens[index + 1]?.text !== ":") {
+      report(token.line, "await is banned. Use Effect.gen or Effect.fn.")
+    }
+  }
   while (peek().kind !== "eof") parseStatement(root, false)
   return problems
 }

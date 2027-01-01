@@ -26,6 +26,19 @@ describe("suppression comments", () => {
     assert.include(problems[0]?.message, "scoped .oxlintrc.json override")
   })
 
+  it("rejects type and runtime guard bypasses even with a rationale", () => {
+    for (const sample of [
+      "// @ts-nocheck legacy code",
+      "// @ts-ignore unsafe assignment",
+      "// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- temporary cast",
+      "// oxlint-disable-next-line no-restricted-globals -- host code",
+      "// oxlint-disable-next-line effecttsgo/strict-effect-provide -- test layer",
+      "// \u0040effect-diagnostics-next-line strictEffectProvide:off -- test layer"
+    ]) {
+      assert.lengthOf(suppressionProblems(sample), 1, sample)
+    }
+  })
+
   it("rejects a blanket disable and a wildcard diagnostic switch", () => {
     const samples = [
       "// oxlint-disable-next-line -- the host shell sets HOME\nexport const home = () => process.env[\"HOME\"]\n",
