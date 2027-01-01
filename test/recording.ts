@@ -20,7 +20,7 @@ import {
   SettingsManager,
   type Skill
 } from "@earendil-works/pi-coding-agent"
-import { Array as Arr, Config, Effect, FileSystem, MutableRef, Option, Schema } from "effect"
+import { Array as Arr, Config, Effect, Exit, Fiber, FileSystem, MutableRef, Option, Schema } from "effect"
 import { vi } from "vitest"
 
 export interface Recording {
@@ -63,14 +63,31 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
 
   // Isolated Vitest workers, sequential tests only. Even with noSkills, Pi enumerates
   // HOME/.agents. Scope stubs per call so paired recordings never share a home.
-  const pi = <A>(phase: string, run: () => Promise<A>) =>
+  const pi = <A>(phase: string, run: () => Promise<A>, abort?: () => Promise<void>) =>
     Effect.acquireUseRelease(
       Effect.sync(() =>
         // Freehand uses the OS temp directory for in-memory sessions.
         vi.stubEnv("HOME", agentDir).stubEnv("PI_CODING_AGENT_DIR", agentDir).stubEnv("PI_OFFLINE", "1")
           .stubEnv("TMPDIR", agentDir).stubEnv("TEMP", agentDir).stubEnv("TMP", agentDir)
       ),
-      () => Effect.tryPromise({ try: run, catch: () => new RecordingError({ phase }) }),
+      () => {
+        const call = Effect.tryPromise({ try: run, catch: () => new RecordingError({ phase }) })
+        // Interrupting tryPromise alone abandons the wait, not Pi's work in this home.
+        if (abort === undefined) return Effect.uninterruptible(call)
+        // Keep the caller interruptible so it can request abort. Even if abort fails
+        // or returns early, the original Promise must settle before we unstub.
+        return Effect.acquireUseRelease(
+          Effect.forkChild(call, { startImmediately: true, uninterruptible: true }),
+          Fiber.join,
+          (pending, exit) => {
+            if (!Exit.hasInterrupts(exit)) return Effect.void
+            return Effect.ensuring(
+              Effect.tryPromise({ try: abort, catch: () => new RecordingError({ phase: "abort" }) }),
+              Fiber.await(pending)
+            )
+          }
+        )
+      },
       () => Effect.sync(() => vi.unstubAllEnvs())
     )
 
@@ -191,7 +208,7 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
       }
       return fauxAssistantMessage("recorded", { timestamp: 1 })
     }])
-    yield* pi("prompt", () => session.prompt(text))
+    yield* pi("prompt", () => session.prompt(text), () => session.abort())
     yield* check
     const request = MutableRef.get(captured)
     if (
