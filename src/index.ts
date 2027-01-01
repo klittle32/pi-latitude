@@ -3,6 +3,7 @@ import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem"
 import * as NodePath from "@effect/platform-node/NodePath"
 import { Effect, Layer, Ref, Schema } from "effect"
 import { select } from "./config.ts"
+import { inspect } from "./inspection.ts"
 import { pending, project } from "./projection.ts"
 import { baseText, selectBase } from "./prompt.ts"
 import { Assets, makeLifetime, type StartupError, Status } from "./runtime.ts"
@@ -25,6 +26,17 @@ export const makeLatitude = (assets: Layer.Layer<Assets, StartupError>): Extensi
   })
   pi.registerFlag("latitude-profile", { type: "string", description: "Base prompt: latitude (short) or default (Pi)" })
   const selection = Effect.suspend(() => select(pi.getFlag("latitude-off"), pi.getFlag("latitude-profile")))
+  pi.registerCommand("latitude", {
+    description: "Inspect Latitude: status, prompt or policy",
+    handler: (args, ctx) => Effect.runPromise(Effect.gen(function*() {
+      const choice = yield* selection
+      const message = yield* lifetime.use(Effect.gen(function*() {
+        const run = yield* Ref.get(yield* Status)
+        return inspect(args, choice, { run, assets: yield* Assets })
+      }))
+      ctx.ui.notify(message ?? inspect(args, choice), "info")
+    }))
+  })
   pi.on("session_start", () => Effect.runPromise(Effect.gen(function*() {
     const choice = yield* selection
     if (choice._tag === "Enabled") return yield* lifetime.start
