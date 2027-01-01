@@ -1,6 +1,6 @@
 # Latitude v1 specification
 
-Target: a Pi companion extension, distributed by npm and GitHub. Requirements below describe planned behavior, not shipped features. Start with Pi 1.12.0 and Freehand 0.1.0 as compatibility fixtures. Record the exact supported versions at release.
+Target: a Pi companion extension, distributed by npm and GitHub. These are acceptance requirements, not a release claim. See [current evidence](research.md). Start with Pi 1.12.0 and Freehand 0.1.0 as compatibility fixtures. Record the exact supported versions at release.
 
 ## F01 — Base prompt
 

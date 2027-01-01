@@ -25,3 +25,11 @@ Decision: use `before_agent_start` to respect existing prompts and select a safe
 ### Provider comparison rules
 
 `test/controls.test.ts` exercises Pi's CLI parser and SDK loader, not a shell subprocess. Compare the replayed, ordered section keys and exact values, opaque content, model, provider, synthetic input and ordered tool declarations. Check each disposable cwd against its own fixture before excluding that field from cross-home equality. Do not trim prose or remove XML wrappers. In the meter-free arm, omit the single resource-meter paragraph and the blank line following it. Stock `tools`, `rules` and `docs` prose is deliberately absent on Pi's custom path; executable tool declarations must still match.
+
+### Scope and compatibility limits
+
+Pi's loader supplies `pi-ai` and `pi-coding-agent`. Only Effect and the Node platform are runtime dependencies. The session's `ManagedRuntime` publishes validated assets and a fresh status `Ref` only after successful startup. A semaphore serializes start, use and shutdown. Off and invalid selections don't start the asset layer. Pi requires Promise callbacks; `src/index.ts` is the runtime bridge.
+
+The signal is the **current** `freehand` section after Pi replays section deltas. Require the active session ID in the mirror-path suffix and compare the length and Effect `Hash.string` of the complete wrapped section with that single path replaced by `<path>`. This is a version compatibility check, not authentication of other extensions. Never read the referenced file. Missing means inactive; a different shape, fingerprint or session means unknown. Recheck the full real-peer matrix before changing this compatibility fixture. A missing section at an early hook is never the decision point.
+
+Only an owned, unchanged short preamble can be upgraded. The default profile retains stock prose. A named `<latitude_policy>` wrapper contains the unmodified policy bytes, including its terminal newline. The paired comparison removes only the expected location/wrapper difference between project policy and the named section, and checks each dynamic Freehand path against its own disposable session before substituting a placeholder. Unrelated content and executable tool declarations aren't normalized away.
