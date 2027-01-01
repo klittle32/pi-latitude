@@ -1,17 +1,15 @@
-import { Array as Arr, Option, pipe, String as Str } from "effect"
+import { Array as Arr, Data, Effect, HashSet, Match, Option, pipe, Schema, String as Str } from "effect"
 
-export interface BannedEffectProblem {
-  readonly line: number
-  readonly message: string
-}
+const BannedEffectProblem = Schema.Struct({ line: Schema.Int, message: Schema.String })
+export type BannedEffectProblem = typeof BannedEffectProblem.Type
 
 type Parts = ReadonlyArray<string>
 
-type Denotation =
-  | { readonly _tag: "Path"; readonly parts: Parts }
-  | { readonly _tag: "Module"; readonly name: string }
-  | { readonly _tag: "RequireFactory" }
-  | { readonly _tag: "Requirer" }
+type Denotation = Data.TaggedEnum<{
+  Path: { readonly parts: Parts }
+  RequireFactory: {}
+  Requirer: {}
+}>
 
 interface Value {
   readonly denoted?: Denotation
@@ -29,24 +27,7 @@ interface FunctionInfo {
   tryLine?: number
 }
 
-class Scope {
-  readonly bindings = new Map<string, Denotation>()
-  readonly functions = new Map<string, FunctionInfo>()
-  readonly parent: Scope | undefined
-  constructor(parent?: Scope) {
-    this.parent = parent
-  }
-
-  lookup(name: string): Denotation | undefined {
-    return this.bindings.get(name) ?? this.parent?.lookup(name)
-  }
-
-  lookupFunction(name: string): FunctionInfo | undefined {
-    return this.functions.get(name) ?? this.parent?.lookupFunction(name)
-  }
-}
-
-const GLOBALS = new Set([
+const GLOBALS = HashSet.fromIterable([
   "JSON",
   "console",
   "Math",
@@ -61,7 +42,7 @@ const GLOBALS = new Set([
   "Effect"
 ])
 
-const NATIVE_ERRORS = new Set([
+const NATIVE_ERRORS = HashSet.fromIterable([
   "Error",
   "TypeError",
   "RangeError",
@@ -72,9 +53,9 @@ const NATIVE_ERRORS = new Set([
   "AggregateError"
 ])
 
-const BANNED_NODE = new Set(["fs", "path", "child_process", "crypto", "http", "https", "timers"])
+const BANNED_NODE = HashSet.fromIterable(["fs", "path", "child_process", "crypto", "http", "https", "timers"])
 
-const REGEX_KEYWORDS = new Set([
+const REGEX_KEYWORDS = HashSet.fromIterable([
   "return",
   "throw",
   "case",
@@ -90,23 +71,72 @@ const REGEX_KEYWORDS = new Set([
   "instanceof"
 ])
 
-const nodeModule = (specifier: string): string | undefined => {
-  const bare = Str.startsWith(specifier, "node:") ? Str.slice(specifier, "node:".length) : specifier
-  const top = Str.split(bare, "/")[0] ?? ""
-  return BANNED_NODE.has(top) ? top : undefined
-}
+type Location = { readonly line: number }
+type Syntax = Data.TaggedEnum<{
+  Async: Location
+  Await: Location
+  Try: Location
+  GeneratorTry: Location
+  Extends: Location & { readonly name: string }
+  Module: Location & { readonly specifier: string }
+  Construct: Location & { readonly name: string }
+  Access: Location & { readonly parts: Parts }
+  Call: Location & { readonly parts: Parts }
+}>
+const Syntax = Data.taggedEnum<Syntax>()
 
-const keyOf = (parts: Parts) => Arr.join(parts, ".")
-
-const normalize = (parts: Parts): Parts =>
-  parts[0] === "globalThis" && parts.length > 1 ? normalize(parts.slice(1)) : parts
-
-const isEnv = (denoted: Denotation | undefined) =>
-  denoted?._tag === "Path" && denoted.parts[0] === "process" && denoted.parts[1] === "env"
+const checkSyntax = Effect.fnUntraced(function*(syntax: Syntax): Effect.fn.Return<Option.Option<BannedEffectProblem>> {
+  const message = Match.valueTags(syntax, {
+    Async: () => Option.some("async function is banned. Use Effect.gen or Effect.fn."),
+    Await: () => Option.some("await is banned. Use Effect.gen or Effect.fn."),
+    Try: () => Option.some("try/catch is banned. Use Effect.try or Effect.catch."),
+    GeneratorTry: () => Option.some("try/catch inside an Effect generator is banned. Use Effect.try or Effect.catch."),
+    Extends: ({ name }) =>
+      HashSet.has(NATIVE_ERRORS, name)
+        ? Option.some(`extends ${name} is banned. Use Schema.TaggedError.`)
+        : Option.none(),
+    Module: ({ specifier }) => {
+      const bare = Str.replace(specifier, /^node:/, "")
+      const name = Arr.headNonEmpty(Str.split(bare, "/"))
+      return HashSet.has(BANNED_NODE, name)
+        ? Option.some(`node:${name} is banned. Use the Effect module instead.`)
+        : Option.none()
+    },
+    Construct: ({ name }) =>
+      Match.value(name).pipe(
+        Match.when("Promise", () => "new Promise is banned. Use Effect.promise or Effect.tryPromise."),
+        Match.when("Date", () => "new Date is banned. Use DateTime."),
+        Match.option
+      ),
+    Access: ({ parts }) =>
+      parts[0] === "process" && parts[1] === "env"
+        ? Option.some("process.env is banned. Use Config or the Host service.")
+        : Option.none(),
+    Call: ({ parts }) => {
+      const called = Arr.join(parts, ".")
+      if (parts[0] === "console") return Option.some("console is banned. Use Effect.log.")
+      if (parts[0] === "Promise") {
+        return Option.some(`${called} is banned. Use Effect constructors and concurrency combinators.`)
+      }
+      return Match.value(called).pipe(
+        Match.whenOr("JSON.parse", "JSON.stringify", () => `${called} is banned. Use Schema.fromJsonString.`),
+        Match.when("Math.random", () => "Math.random is banned. Use Random."),
+        Match.when("Date.now", () => "Date.now is banned. Use Clock or DateTime."),
+        Match.whenOr("setTimeout", "setInterval", () => `${called} is banned. Use Effect.sleep or Schedule.`),
+        Match.when("crypto.randomUUID", () => "crypto.randomUUID is banned. Use SecureRandom."),
+        Match.when("fetch", () => "fetch is banned. Use HttpClient."),
+        Match.option
+      )
+    }
+  })
+  return Option.map(message, (text) => ({ line: syntax.line, message: text }))
+})
 
 const empty: Value = {}
 
-const tokenize = (source: string): Array<Token> => {
+// These passes advance interdependent cursors. Keep them synchronous and local to one
+// execution; only resolved syntax, not mutable parser state, reaches the diagnostic rules.
+const tokenize = Effect.fn("tokenize")((source: string) => Effect.sync(() => {
   const tokens: Array<Token> = []
   let index = 0
   let line = 1
@@ -212,7 +242,7 @@ const tokenize = (source: string): Array<Token> => {
       let text = ""
       while (index < source.length && /[A-Za-z0-9_$]/.test(source[index] ?? "")) text += source[index++]
       push("id", text, start)
-      canRegex = REGEX_KEYWORDS.has(text)
+      canRegex = HashSet.has(REGEX_KEYWORDS, text)
       continue
     }
     if (/[0-9]/.test(char)) {
@@ -229,20 +259,38 @@ const tokenize = (source: string): Array<Token> => {
     const op = pipe(
       ["===", "!==", "...", "=>", "??", "?.", "&&", "||", "==", "!=", "<=", ">=", "++", "--", "**"],
       Arr.findFirst((item) => Str.startsWith(three, item)),
-      Option.getOrUndefined
-    ) ?? char
+      Option.getOrElse(() => char)
+    )
     push("op", op, start)
     index += op.length
     canRegex = Str.includes("([{:;,=!?+-~*%&|^<>", char)
   }
   tokens.push({ kind: "eof", text: "", line })
   return tokens
-}
+}))
 
-export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEffectProblem> => {
-  const tokens = tokenize(sourceText)
-  const problems: Array<BannedEffectProblem> = []
-  const seen = new Set<string>()
+const scan = Effect.fn("scan")((tokens: ReadonlyArray<Token>) => Effect.sync(() => {
+  class Scope {
+    readonly bindings = new Map<string, Denotation>()
+    readonly functions = new Map<string, FunctionInfo>()
+    readonly parent: Scope | undefined
+    constructor(parent?: Scope) {
+      this.parent = parent
+    }
+
+    lookup(name: string): Denotation | undefined {
+      return this.bindings.get(name) ?? this.parent?.lookup(name)
+    }
+
+    lookupFunction(name: string): FunctionInfo | undefined {
+      return this.functions.get(name) ?? this.parent?.lookupFunction(name)
+    }
+  }
+
+  const normalize = (parts: Parts): Parts =>
+    parts[0] === "globalThis" && parts.length > 1 ? normalize(Arr.drop(parts, 1)) : parts
+
+  const found: Array<Syntax> = []
   let cursor = 0
 
   const eof: Token = { kind: "eof", text: "", line: tokens[tokens.length - 1]?.line ?? 1 }
@@ -254,29 +302,16 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
     return token
   }
 
-  const report = (line: number, message: string) => {
-    const key = `${line}:${message}`
-    if (seen.has(key)) return
-    seen.add(key)
-    problems.push({ line, message })
-  }
-
-  const reportModule = (line: number, specifier: string) => {
-    const name = nodeModule(specifier)
-    if (name === undefined) return
-    report(line, `node:${name} is banned. Use the Effect module instead.`)
-  }
-
   const note = (value: Value, line: number) => {
-    if (!isEnv(value.denoted)) return
-    report(line, "process.env is banned. Use Config or the Host service.")
+    if (value.denoted?._tag === "Path" && value.denoted.parts[0] !== "opaque") {
+      found.push(Syntax.Access({ line, parts: value.denoted.parts }))
+    }
   }
 
   const extend = (value: Value, name: string): Value => {
     if (value.denoted?._tag === "Path") {
       return { denoted: { _tag: "Path", parts: normalize([...value.denoted.parts, name]) } }
     }
-    if (value.denoted?._tag === "Module") return { denoted: value.denoted }
     return empty
   }
 
@@ -307,8 +342,8 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
   }
 
   const parseExpression = (scope: Scope): Value => {
-    if (at("async")) {
-      report(peek().line, "async function is banned. Use Effect.gen or Effect.fn.")
+    if (peek().kind === "id" && at("async")) {
+      found.push(Syntax.Async({ line: peek().line }))
       eat("async")
     }
     if (peek().kind === "id" && at("await")) eat("await")
@@ -316,10 +351,8 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
       const line = eat("new").line
       const constructed = parsePostfix(scope, parsePrimary(scope), true)
       if (at("(")) skipBalanced("(", ")")
-      if (constructed.denoted?._tag === "Path" && keyOf(constructed.denoted.parts) === "Promise") {
-        report(line, "new Promise is banned. Use Effect.promise or Effect.tryPromise.")
-      } else if (constructed.denoted?._tag === "Path" && keyOf(constructed.denoted.parts) === "Date") {
-        report(line, "new Date is banned. Use DateTime.")
+      if (constructed.denoted?._tag === "Path") {
+        found.push(Syntax.Construct({ line, name: Arr.join(constructed.denoted.parts, ".") }))
       }
       return empty
     }
@@ -412,7 +445,7 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
           ? { denoted: found, line: token.line }
           : { denoted: found, tryLine, line: token.line }
       }
-      if (GLOBALS.has(token.text)) {
+      if (HashSet.has(GLOBALS, token.text)) {
         return { denoted: { _tag: "Path", parts: [token.text] }, line: token.line }
       }
       return tryLine === undefined
@@ -466,7 +499,7 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
           else break
         }
         if (at(")")) eat(")")
-        reportCall(value, args, line)
+        noteCall(value, args, line)
         const result = callResult(value, line)
         const tryLine = pipe(
           args,
@@ -504,54 +537,31 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
 
   const callResult = (callee: Value, line: number): Value => {
     if (callee.denoted?._tag === "RequireFactory") return { denoted: { _tag: "Requirer" }, line }
-    if (
-      callee.denoted?._tag === "Path" &&
-      (keyOf(callee.denoted.parts) === "Effect.fn" || keyOf(callee.denoted.parts) === "Effect.fnUntraced")
-    ) {
-      return { denoted: { _tag: "Path", parts: ["Effect", "fn", "call"] }, line }
-    }
-    if (callee.denoted?._tag === "Path" && keyOf(callee.denoted.parts) === "import") {
-      const specifier = lastString(line)
-      const name = specifier === undefined ? undefined : nodeModule(specifier)
-      return name === undefined ? empty : { denoted: { _tag: "Module", name }, line }
+    if (callee.denoted?._tag === "Path") {
+      const called = Arr.join(callee.denoted.parts, ".")
+      if (called === "Effect.fn" || called === "Effect.fnUntraced") {
+        return { denoted: { _tag: "Path", parts: ["Effect", "fn", "call"] }, line }
+      }
     }
     return empty
   }
 
-  const reportCall = (callee: Value, args: ReadonlyArray<Value>, line: number) => {
+  const noteCall = (callee: Value, args: ReadonlyArray<Value>, line: number) => {
     const denoted = callee.denoted
-    if (denoted?._tag === "Path") {
-      const called = keyOf(denoted.parts)
-      if (called === "JSON.parse" || called === "JSON.stringify") {
-        report(line, `${called} is banned. Use Schema.fromJsonString.`)
-      } else if (denoted.parts[0] === "console") report(line, "console is banned. Use Effect.log.")
-      else if (called === "Math.random") report(line, "Math.random is banned. Use Random.")
-      else if (denoted.parts[0] === "Promise") {
-        report(line, `${called} is banned. Use Effect constructors and concurrency combinators.`)
-      } else if (called === "Date.now") report(line, "Date.now is banned. Use Clock or DateTime.")
-      else if (called === "setTimeout" || called === "setInterval") {
-        report(line, `${called} is banned. Use Effect.sleep or Schedule.`)
-      } else if (called === "crypto.randomUUID") report(line, "crypto.randomUUID is banned. Use SecureRandom.")
-      else if (called === "fetch") report(line, "fetch is banned. Use HttpClient.")
-      else if (called === "import" || called === "process.getBuiltinModule") {
-        const specifier = lastString(line)
-        if (specifier !== undefined) reportModule(line, specifier)
-      }
+    const called = denoted?._tag === "Path" ? Arr.join(denoted.parts, ".") : ""
+    if (denoted?._tag === "Path" && denoted.parts[0] !== "opaque") {
+      found.push(Syntax.Call({ line, parts: denoted.parts }))
+    }
+    if (denoted?._tag === "Requirer" || called === "import" || called === "process.getBuiltinModule") {
+      const specifier = lastString(line)
+      if (specifier !== undefined) found.push(Syntax.Module({ line, specifier }))
     }
     if (
-      denoted?._tag === "Path" &&
-      (keyOf(denoted.parts) === "Effect.gen" || keyOf(denoted.parts) === "Effect.fn" ||
-        keyOf(denoted.parts) === "Effect.fnUntraced" || keyOf(denoted.parts) === "Effect.fn.call")
+      called === "Effect.gen" || called === "Effect.fn" || called === "Effect.fnUntraced" || called === "Effect.fn.call"
     ) {
       for (const arg of args) {
-        if (arg.tryLine !== undefined) {
-          report(arg.tryLine, "try/catch inside an Effect generator is banned. Use Effect.try or Effect.catch.")
-        }
+        if (arg.tryLine !== undefined) found.push(Syntax.GeneratorTry({ line: arg.tryLine }))
       }
-    }
-    if (denoted?._tag === "Requirer") {
-      const specifier = lastString(line)
-      if (specifier !== undefined) reportModule(line, specifier)
     }
   }
 
@@ -618,7 +628,7 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
   const parseFunction = (scope: Scope, expression: boolean): Value => {
     const line = peek().line
     if (at("async")) {
-      report(line, "async function is banned. Use Effect.gen or Effect.fn.")
+      found.push(Syntax.Async({ line }))
       eat("async")
     }
     if (at("function")) eat("function")
@@ -649,9 +659,7 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
       const line = peek().line
       const name = peek().kind === "id" ? eat().text : ""
       const local = scope.lookup(name)
-      if (local === undefined && NATIVE_ERRORS.has(name)) {
-        report(line, `extends ${name} is banned. Use Schema.TaggedError.`)
-      }
+      if (local === undefined) found.push(Syntax.Extends({ line, name }))
     }
     if (at("{")) parseBlock(new Scope(scope), false)
     return empty
@@ -697,7 +705,7 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
 
   const parseStatement = (scope: Scope, generator: boolean) => {
     if (at("async") && (tokens[cursor + 1]?.text === "function" || tokens[cursor + 1]?.text === "(")) {
-      report(peek().line, "async function is banned. Use Effect.gen or Effect.fn.")
+      found.push(Syntax.Async({ line: peek().line }))
       eat("async")
     }
     if (at("import")) {
@@ -715,7 +723,7 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
         skipBalanced("{", "}")
         if (at("from")) {
           eat("from")
-          if (peek().kind === "str") reportModule(peek().line, eat().text)
+          if (peek().kind === "str") found.push(Syntax.Module({ line: peek().line, specifier: eat().text }))
         }
         if (at(";")) eat(";")
         return
@@ -736,7 +744,7 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
       return
     }
     if (at("try")) {
-      report(peek().line, "try/catch is banned. Use Effect.try or Effect.catch.")
+      found.push(Syntax.Try({ line: peek().line }))
       eat("try")
       parseBlock(scope, false)
       if (at("catch")) {
@@ -784,7 +792,7 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
     const line = eat("import").line
     if (at("type")) eat("type")
     if (peek().kind === "str") {
-      reportModule(line, eat().text)
+      found.push(Syntax.Module({ line, specifier: eat().text }))
       if (at(";")) eat(";")
       return
     }
@@ -821,7 +829,7 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
     }
     if (at("from")) eat("from")
     const specifier = peek().kind === "str" ? eat().text : ""
-    reportModule(line, specifier)
+    found.push(Syntax.Module({ line, specifier }))
     for (const binding of names) {
       if ((specifier === "node:module" || specifier === "module") && binding.imported === "createRequire") {
         scope.bindings.set(binding.local, { _tag: "RequireFactory" })
@@ -839,9 +847,15 @@ export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEf
     if (token.kind !== "id" || token.text !== "await") continue
     const previous = tokens[index - 1]?.text
     if (previous !== "." && previous !== "?." && tokens[index + 1]?.text !== ":") {
-      report(token.line, "await is banned. Use Effect.gen or Effect.fn.")
+      found.push(Syntax.Await({ line: token.line }))
     }
   }
   while (peek().kind !== "eof") parseStatement(root, false)
-  return problems
-}
+  return found
+}))
+
+export const bannedEffectProblems = Effect.fn("bannedEffectProblems")(function*(source: string) {
+  const syntax = yield* scan(yield* tokenize(source))
+  const problems = yield* Effect.forEach(syntax, checkSyntax)
+  return Arr.dedupe(Arr.getSomes(problems))
+})

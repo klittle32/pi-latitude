@@ -11,7 +11,20 @@
  * It prints the lines to add and changes no file.
  */
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
-import { Array as Arr, Console, Effect, FileSystem, Path, pipe, Record as Rec, Schema, String as Str } from "effect"
+import {
+  Array as Arr,
+  Console,
+  Effect,
+  FileSystem,
+  HashMap,
+  Option,
+  Path,
+  pipe,
+  Record as Rec,
+  Schema,
+  String as Str,
+  Tuple
+} from "effect"
 import { nativeRules, PRESET, ruleKey } from "./effect-rules.ts"
 
 class RulesOutOfDate extends Schema.TaggedError<RulesOutOfDate, { readonly brand: unique symbol }>()(
@@ -46,38 +59,34 @@ const program = Effect.gen(function*() {
   const path = yield* Path.Path
   const script = yield* path.fromFileUrl(new URL(import.meta.url))
   const root = path.dirname(path.dirname(script))
-  const read = (file: string) => fs.readFileString(path.join(root, file))
+  const read = Effect.fn("readRuleConfig")((file: string) => fs.readFileString(path.join(root, file)))
 
   const rules = yield* nativeRules(root)
   const names = yield* Schema.decodeEffect(SeverityNames)(yield* read(SEVERITY_SCHEMA))
   const tsconfig = yield* Schema.decodeEffect(Tsconfig)(yield* read("tsconfig.json"))
   const oxlintrc = yield* Schema.decodeEffect(Oxlintrc)(yield* read(".oxlintrc.json"))
 
-  const nameOf = new Map(pipe(
-    Rec.keys(names.definitions.effectLanguageServicePluginDiagnosticSeverityDefinition.properties),
-    Arr.map((name) => [ruleKey(name), name] as const)
-  ))
-  const severities: { [key: string]: unknown } = {}
-  for (const plugin of tsconfig.compilerOptions.plugins) {
-    if (plugin.name !== "@effect/language-service") continue
-    const diagnosticSeverity = plugin.diagnosticSeverity
-    if (diagnosticSeverity === undefined) continue
-    for (const [key, value] of Rec.toEntries(diagnosticSeverity)) {
-      severities[key] = value
-    }
-  }
-
-  const problems: Array<string> = []
-  if (!Arr.some(oxlintrc.extends ?? [], (entry) => Str.endsWith(entry, "oxlint-presets/effect-native.json"))) {
-    problems.push(`.oxlintrc.json: "extends" does not list ./${PRESET}`)
-  }
-  for (const rule of rules) {
-    const name = nameOf.get(ruleKey(rule))
-    // A rule without a tsc diagnostic of the same name is enforced by oxlint alone.
-    if (name !== undefined && severities[name] !== "error") {
-      problems.push(`tsconfig.json: add "${name}": "error" under diagnosticSeverity`)
-    }
-  }
+  const properties = names.definitions.effectLanguageServicePluginDiagnosticSeverityDefinition.properties
+  const nameOf = HashMap.fromIterable(
+    yield* Effect.forEach(Rec.keys(properties), (name) => Effect.map(ruleKey(name), (key) => Tuple.make(key, name)))
+  )
+  const severities = pipe(
+    tsconfig.compilerOptions.plugins,
+    Arr.filter((plugin) => plugin.name === "@effect/language-service"),
+    Arr.flatMap((plugin) => Rec.toEntries(plugin.diagnosticSeverity ?? {})),
+    Rec.fromEntries
+  )
+  const extendsPreset = Arr.some(oxlintrc.extends ?? [], Str.endsWith("oxlint-presets/effect-native.json"))
+  // A rule without a tsc diagnostic of the same name is enforced by oxlint alone.
+  const keys = yield* Effect.forEach(rules, ruleKey)
+  const problems = pipe(
+    keys,
+    Arr.map((key) => HashMap.get(nameOf, key)),
+    Arr.getSomes,
+    Arr.filter((name) => !Option.contains(Rec.get(severities, name), "error")),
+    Arr.map((name) => `tsconfig.json: add "${name}": "error" under diagnosticSeverity`),
+    Arr.prependAll(extendsPreset ? [] : [`.oxlintrc.json: "extends" does not list ./${PRESET}`])
+  )
   if (problems.length > 0) {
     yield* Console.error(Arr.join(problems, "\n"))
     return yield* new RulesOutOfDate({ count: problems.length })

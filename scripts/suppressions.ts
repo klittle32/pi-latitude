@@ -1,4 +1,4 @@
-import { Array as Arr, Option, String as Str } from "effect"
+import { Array as Arr, Effect, HashSet, Option, Schema, String as Str } from "effect"
 
 const COMMENT_LINE_DIRECTIVE =
   /(?:^|\n)\s*(?:\*\s*)?(oxlint-disable(?:-next-line|-line)?|eslint-disable(?:-next-line|-line)?|@effect-diagnostics(?:-next-line)?|@ts-expect-error|@ts-ignore|@ts-nocheck)/g
@@ -12,17 +12,13 @@ const RULES_FORBIDDEN_INLINE = [
   "no-restricted-properties"
 ]
 
-export interface SuppressionProblem {
-  readonly line: number
-  readonly message: string
-}
+const SuppressionProblem = Schema.Struct({ line: Schema.Int, message: Schema.String })
+export type SuppressionProblem = typeof SuppressionProblem.Type
 
-interface CommentSpan {
-  readonly line: number
-  readonly text: string
-}
+const CommentSpan = Schema.Struct({ line: Schema.Int, text: Schema.String })
+type CommentSpan = typeof CommentSpan.Type
 
-const REGEX_KEYWORDS = new Set([
+const REGEX_KEYWORDS = HashSet.fromIterable([
   "return",
   "throw",
   "case",
@@ -38,7 +34,8 @@ const REGEX_KEYWORDS = new Set([
   "instanceof"
 ])
 
-export const commentSpans = (source: string): Array<CommentSpan> => {
+// Keep the recursive lexer and its cursors local to a single execution, not a fiber step per character.
+export const commentSpans = Effect.fn("commentSpans")((source: string) => Effect.sync(() => {
   const found: Array<CommentSpan> = []
   let index = 0
   let line = 1
@@ -156,7 +153,7 @@ export const commentSpans = (source: string): Array<CommentSpan> => {
       if (/[A-Za-z_$]/.test(char)) {
         let word = ""
         while (index < source.length && /[A-Za-z0-9_$]/.test(source[index] ?? "")) word += source[index++]
-        canRegex = REGEX_KEYWORDS.has(word)
+        canRegex = HashSet.has(REGEX_KEYWORDS, word)
         continue
       }
       if (/[0-9]/.test(char)) {
@@ -171,57 +168,54 @@ export const commentSpans = (source: string): Array<CommentSpan> => {
 
   scanCode(false)
   return found
-}
+}))
 
-const hasReason = (text: string) => /[A-Za-z]{3,}/.test(text)
-
-const namesForbiddenInlineRule = (rules: string) =>
-  Arr.some(RULES_FORBIDDEN_INLINE, (rule) => Str.includes(rules, rule))
-
-export const suppressionProblems = (source: string): Array<SuppressionProblem> => {
-  const problems: Array<SuppressionProblem> = []
-  for (const comment of commentSpans(source)) {
-    for (const match of Str.matchAll(comment.text, COMMENT_LINE_DIRECTIVE)) {
-      const directive = match[1] ?? ""
-      const body = Str.slice(comment.text, (match.index ?? 0) + match[0].length)
-      const typescriptDirective = Str.startsWith(directive, "@ts-")
-      const dash = typescriptDirective ? Option.none() : Str.indexOf(body, "--")
-      const rules = Option.match(dash, {
-        onNone: () => body,
-        onSome: (index) => Str.slice(body, 0, index)
-      })
-      const reason = typescriptDirective
-        ? Str.replace(body, /^[\s:]+/, "")
-        : Option.match(dash, {
-          onNone: () => "",
-          onSome: (index) => Str.slice(body, index + 2)
-        })
-      const namedRules = Str.trim(rules)
-      const blanket = namedRules === "" || namedRules === "*" || /(^|[\s,])\*(?::[A-Za-z]+)?\b/.test(namedRules)
-
-      if (directive === "@ts-nocheck" || directive === "@ts-ignore") {
-        problems.push({ line: comment.line, message: `${directive} bypasses native checking` })
-        continue
-      }
-      if (
-        !typescriptDirective && (blanket || Str.startsWith(directive, "@effect-") || namesForbiddenInlineRule(rules))
-      ) {
-        problems.push({
-          line: comment.line,
-          message:
-            `${directive} silences an Effect-native rule. State the boundary in a scoped .oxlintrc.json override instead`
-        })
-        continue
-      }
-      if (!hasReason(reason)) {
-        problems.push({
-          line: comment.line,
-          message: typescriptDirective
-            ? `${directive} needs a reason after the directive`
-            : `${directive} needs a reason after --`
-        })
-      }
-    }
+const directiveProblem = Effect.fnUntraced(function*(
+  line: number,
+  directive: string,
+  body: string
+): Effect.fn.Return<Option.Option<SuppressionProblem>> {
+  if (directive === "@ts-nocheck" || directive === "@ts-ignore") {
+    return Option.some({ line, message: `${directive} bypasses native checking` })
   }
-  return problems
-}
+  if (Str.startsWith(directive, "@ts-")) {
+    const reason = Str.replace(body, /^[\s:]+/, "")
+    return /[A-Za-z]{3,}/.test(reason)
+      ? Option.none()
+      : Option.some({ line, message: `${directive} needs a reason after the directive` })
+  }
+
+  const dash = Str.indexOf(body, "--")
+  const rules = Option.match(dash, {
+    onNone: () => body,
+    onSome: (index) => Str.slice(body, 0, index)
+  })
+  const namedRules = Str.trim(rules)
+  const blanket = namedRules === "" || namedRules === "*" || /(^|[\s,])\*(?::[A-Za-z]+)?\b/.test(namedRules)
+  if (
+    blanket || Str.startsWith(directive, "@effect-") ||
+    Arr.some(RULES_FORBIDDEN_INLINE, (rule) => Str.includes(rules, rule))
+  ) {
+    return Option.some({
+      line,
+      message:
+        `${directive} silences an Effect-native rule. State the boundary in a scoped .oxlintrc.json override instead`
+    })
+  }
+  return Option.exists(dash, (index) => /[A-Za-z]{3,}/.test(Str.slice(body, index + 2)))
+    ? Option.none()
+    : Option.some({ line, message: `${directive} needs a reason after --` })
+})
+
+export const suppressionProblems = Effect.fn("suppressionProblems")(function*(source: string) {
+  const comments = yield* commentSpans(source)
+  const problems = yield* Effect.forEach(
+    comments,
+    ({ line, text }) =>
+      Effect.forEach(
+        Str.matchAll(text, COMMENT_LINE_DIRECTIVE),
+        (match) => directiveProblem(line, match[1] ?? "", Str.slice(text, (match.index ?? 0) + match[0].length))
+      )
+  )
+  return Arr.getSomes(Arr.flatten(problems))
+})

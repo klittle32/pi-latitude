@@ -1,6 +1,7 @@
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
-import { Array as Arr, Console, Effect, FileSystem, Path, Schema, String as Str } from "effect"
+import { Array as Arr, Console, Effect, FileSystem, HashSet, Path, Schema, String as Str } from "effect"
 import { bannedEffectProblems } from "./banned-effect.ts"
+import { standardProblems } from "./effect-standard.ts"
 import { suppressionProblems } from "./suppressions.ts"
 
 class EffectGateFailed extends Schema.TaggedError<EffectGateFailed, { readonly brand: unique symbol }>()(
@@ -10,39 +11,45 @@ class EffectGateFailed extends Schema.TaggedError<EffectGateFailed, { readonly b
 
 const CODE = /\.(?:[cm]?ts|tsx|[cm]?js)$/
 
-const SKIP = new Set(["node_modules", "dist", ".git", ".repos", "coverage"])
+const SKIP = HashSet.make("node_modules", "dist", ".git", ".repos", "coverage")
 
-const walk = (directory: string): Effect.Effect<Array<string>, never, FileSystem.FileSystem | Path.Path> =>
-  Effect.gen(function*() {
-    const fs = yield* FileSystem.FileSystem
-    const path = yield* Path.Path
-    const found: Array<string> = []
-    for (const entry of yield* fs.readDirectoryEntries(directory)) {
-      if (SKIP.has(entry.name)) continue
+type DirectoryError = Effect.Error<ReturnType<FileSystem.FileSystem["readDirectoryEntries"]>>
+
+const walk = Effect.fn("walk")(function*(
+  directory: string
+): Effect.fn.Return<Array<string>, DirectoryError, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const entries = yield* fs.readDirectoryEntries(directory)
+  const included = Arr.filter(entries, (entry) => !HashSet.has(SKIP, entry.name))
+  return Arr.flatten(
+    yield* Effect.forEach(included, (entry) => {
       const full = path.join(directory, entry.name)
-      if (entry.type === "Directory") found.push(...yield* walk(full))
-      else if (entry.type === "File" && CODE.test(entry.name)) found.push(full)
-    }
-    return found
-  }).pipe(Effect.orDie)
+      if (entry.type === "Directory") return walk(full)
+      return Effect.succeed(entry.type === "File" && CODE.test(entry.name) ? [full] : [])
+    })
+  )
+})
+
+const checkFile = Effect.fn("checkFile")(function*(root: string, file: string) {
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const relative = Arr.join(Str.split(path.relative(root, file), path.sep), "/")
+  const text = yield* fs.readFileString(file)
+  const checks = yield* Effect.all([
+    suppressionProblems(text),
+    bannedEffectProblems(text),
+    standardProblems(relative, text)
+  ])
+  return Arr.map(Arr.flatten(checks), (problem) => `${relative}:${problem.line}: ${problem.message}`)
+})
 
 const program = Effect.gen(function*() {
-  const fs = yield* FileSystem.FileSystem
   const path = yield* Path.Path
   const script = yield* path.fromFileUrl(new URL(import.meta.url))
   const root = path.dirname(path.dirname(script))
   const files = yield* walk(root)
-  const problems: Array<string> = []
-  for (const file of files) {
-    const relative = Arr.join(Str.split(path.relative(root, file), path.sep), "/")
-    const text = yield* fs.readFileString(file)
-    for (const problem of suppressionProblems(text)) {
-      problems.push(`${relative}:${problem.line}: ${problem.message}`)
-    }
-    for (const problem of bannedEffectProblems(text)) {
-      problems.push(`${relative}:${problem.line}: ${problem.message}`)
-    }
-  }
+  const problems = Arr.flatten(yield* Effect.forEach(files, (file) => checkFile(root, file)))
   if (problems.length > 0) {
     yield* Console.error(Arr.join(problems, "\n"))
     return yield* new EffectGateFailed({ count: problems.length })
