@@ -18,7 +18,7 @@ import {
   SettingsManager,
   type Skill
 } from "@earendil-works/pi-coding-agent"
-import { Array as Arr, Effect, FileSystem, MutableRef, Option, Schema } from "effect"
+import { Array as Arr, Config, Effect, FileSystem, MutableRef, Option, Schema } from "effect"
 import { vi } from "vitest"
 
 export interface Recording {
@@ -47,6 +47,9 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
   readonly sessionStartEvent?: SessionStartEvent | undefined
   readonly expectedStartupError?: string | undefined
 } = {}) {
+  // Fail closed if a runner overrides our worker pool (e.g. --pool=forks).
+  const isolated = yield* Config.option(Config.String("LATITUDE_ISOLATED_WORKER"))
+  if (!Option.contains(isolated, "1")) return yield* new RecordingError({ phase: "worker isolation" })
   const fs = yield* FileSystem.FileSystem
   const cwd = yield* fs.makeTempDirectoryScoped()
   const agentDir = yield* fs.makeTempDirectoryScoped()

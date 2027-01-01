@@ -1,10 +1,16 @@
 import { NodeServices } from "@effect/platform-node"
 import { assert, layer } from "@effect/vitest"
-import { Array as Arr, Effect } from "effect"
+import { Array as Arr, Config, Effect, Option } from "effect"
 import latitude from "../src/index.ts"
 import { declarationsEqual, openRecording } from "./recording.ts"
 
 layer(NodeServices.layer)("Pi recording provider", (it) => {
+  it.effect("isolates the worker before Pi can refresh ambient provider availability", () =>
+    Effect.gen(function*() {
+      assert.strictEqual(yield* Config.String("PI_OFFLINE"), "1")
+      assert.isTrue(Option.isNone(yield* Config.option(Config.String("LATITUDE_PARENT_CANARY"))))
+    }))
+
   it.effect("retains tool declarations after reload and detects a real request missing grep", () =>
     Effect.gen(function*() {
       const fixture = yield* openRecording({ extensionFactories: [latitude] })

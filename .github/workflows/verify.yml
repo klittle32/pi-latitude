@@ -16,6 +16,8 @@ jobs:
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
       - run: pnpm verify
+        env:
+          LATITUDE_PARENT_CANARY: synthetic
       - name: Check package boundary
         shell: bash
         run: |
