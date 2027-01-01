@@ -10,6 +10,7 @@ import {
 } from "@earendil-works/pi-ai"
 import {
   createAgentSession,
+  DefaultPackageManager,
   DefaultResourceLoader,
   type ExtensionFactory,
   ModelRuntime,
@@ -39,6 +40,7 @@ class RecordingError extends Schema.TaggedError<RecordingError, { readonly brand
 }) {}
 
 export const openRecording = Effect.fn("openRecording")(function*(options: {
+  readonly installSource?: string | undefined
   readonly systemPrompt?: string | undefined
   readonly appendSystemPrompt?: ReadonlyArray<string> | undefined
   readonly extensionFactories?: ReadonlyArray<ExtensionFactory> | undefined
@@ -72,12 +74,21 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
       () => Effect.sync(() => vi.unstubAllEnvs())
     )
 
-  const settingsManager = SettingsManager.inMemory({ retry: { enabled: false } })
+  const { installSource } = options
+  if (installSource !== undefined) {
+    const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false })
+    const manager = new DefaultPackageManager({ cwd, agentDir, settingsManager, commandOutput: "capture" })
+    yield* pi("install", () => manager.installAndPersist(installSource))
+    yield* pi("persist", () => settingsManager.flush())
+  }
+  const settingsManager = installSource === undefined ?
+    SettingsManager.inMemory({ retry: { enabled: false } }) :
+    SettingsManager.create(cwd, agentDir, { projectTrusted: false })
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir,
     settingsManager,
-    noExtensions: true,
+    noExtensions: installSource === undefined,
     noSkills: true,
     noContextFiles: true,
     noPromptTemplates: true,
