@@ -13,6 +13,7 @@ import {
   DefaultResourceLoader,
   type ExtensionFactory,
   ModelRuntime,
+  type SessionEntry,
   SessionManager,
   type SessionStartEvent,
   SettingsManager,
@@ -46,7 +47,9 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
   readonly agentsFiles?: ReadonlyArray<{ path: string; content: string }> | undefined
   readonly skills?: ReadonlyArray<Skill> | undefined
   readonly tools?: ReadonlyArray<string> | undefined
+  readonly mode?: "print" | "tui" | undefined
   readonly sessionStartEvent?: SessionStartEvent | undefined
+  readonly resumeEntries?: ReadonlyArray<SessionEntry> | undefined
   readonly expectedStartupError?: string | undefined
 } = {}) {
   // Fail closed if a runner overrides our worker pool (e.g. --pool=forks).
@@ -107,7 +110,7 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
       return createAgentSession({
         cwd,
         agentDir,
-        sessionManager: SessionManager.inMemory(cwd),
+        sessionManager: SessionManager.inMemory(cwd, undefined, [...options.resumeEntries ?? []]),
         settingsManager,
         resourceLoader,
         modelRuntime,
@@ -145,7 +148,7 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
   })))
   for (const [name, value] of options.flags ?? []) session.extensionRunner.setFlagValue(name, value)
   yield* pi("bind", () => session.bindExtensions({
-    mode: "print",
+    mode: options.mode ?? "print",
     onError: ({ event, error }) => {
       if (event === "session_start" && error === MutableRef.get(expected)) MutableRef.set(expected, undefined)
       else MutableRef.set(failed, true)
