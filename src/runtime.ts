@@ -1,4 +1,5 @@
 import { Context, Effect, FileSystem, Layer, ManagedRuntime, Option, Path, Ref, Schema, Semaphore } from "effect"
+import { hasSingleMeter } from "./prompt.ts"
 
 const AssetName = Schema.Literals(["latitude.md", "context-management.md"])
 const decodeAsset = Schema.decodeEffect(Schema.String.check(Schema.isPattern(/\S/)))
@@ -15,7 +16,9 @@ const readAsset = Effect.fn("Latitude.readAsset")(function*(asset: typeof AssetN
   const path = yield* Path.Path
   const fs = yield* FileSystem.FileSystem
   const file = yield* path.fromFileUrl(new URL(`../docs/reference/${asset}`, import.meta.url))
-  return yield* decodeAsset(yield* fs.readFileString(file))
+  const text = yield* decodeAsset(yield* fs.readFileString(file))
+  if (asset === "latitude.md" && !hasSingleMeter(text)) return yield* new StartupError({ asset })
+  return text
 }, (effect, asset) => Effect.mapError(effect, () => new StartupError({ asset })))
 
 export class Assets extends Context.Service<Assets, {
@@ -47,5 +50,12 @@ export const makeLifetime = Effect.fn("Latitude.makeLifetime")(function*(layer: 
     yield* runtime.contextEffect.pipe(Effect.onError(() => runtime.disposeEffect))
     yield* Ref.set(active, Option.some(runtime))
   })
-  return { start: gate.withPermit(start), shutdown: gate.withPermit(close) }
+  const use = <A>(action: Effect.Effect<A, never, Assets>) =>
+    gate.withPermit(Effect.gen(function*() {
+      const current = yield* Ref.get(active)
+      if (Option.isNone(current)) return undefined
+      const context = yield* current.value.contextEffect
+      return yield* Effect.provideContext(action, context)
+    }))
+  return { start: gate.withPermit(start), shutdown: gate.withPermit(close), use }
 })

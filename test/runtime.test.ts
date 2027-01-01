@@ -43,7 +43,7 @@ layer(NodeServices.layer)("Latitude lifecycle", (it) => {
       const recording = yield* openRecording({ extensionFactories: [latitude] })
       assertOneHandler(recording.session)
       const blankPolicy = FileSystem.layerNoop({
-        readFileString: (path) => Effect.succeed(String.endsWith(path, "latitude.md") ? "test" : " \n")
+        readFileString: (path) => Effect.succeed(String.endsWith(path, "latitude.md") ? assets.prompt : " \n")
       })
       const invalid = Assets.layer.pipe(Layer.provide(blankPolicy))
       const error = yield* Effect.flip(Layer.build(invalid))
