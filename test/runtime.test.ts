@@ -2,9 +2,7 @@ import { fauxAssistantMessage, fauxProvider, getCurrentSystemMessage } from "@ea
 import {
   type AgentSession,
   AgentSessionRuntime,
-  type AgentSessionServices,
   createAgentSessionFromServices,
-  type CreateAgentSessionRuntimeFactory,
   type ExtensionFactory
 } from "@earendil-works/pi-coding-agent"
 import { NodePath, NodeServices } from "@effect/platform-node"
@@ -14,39 +12,37 @@ import latitude, { makeLatitude } from "../src/index.ts"
 import { Assets, makeLifetime, StartupError } from "../src/runtime.ts"
 import { declarationsEqual, openRecording } from "./recording.ts"
 
-// SDK boundary: rebuild only the extension instances. Both sessions use the same isolated
-// project, resource loader, settings and recording provider; never select a fallback model.
-const replacement = (services: AgentSessionServices, session: AgentSession): CreateAgentSessionRuntimeFactory => {
-  const model = session.model
-  assert.isDefined(model)
-  return (target) => Effect.runPromise(Effect.gen(function*() {
-    yield* Effect.promise(() => services.resourceLoader.reload())
-    const next = yield* Effect.promise(() => createAgentSessionFromServices({ ...target, services, model }))
-    return { ...next, services, diagnostics: [] }
-  }))
-}
-
 type Fixture = Effect.Success<ReturnType<typeof openRecording>>
 
-const takeRuntime = ({ session, cwd, agentDir, inPiHome, transferSession }: Fixture) => {
-  const { settingsManager, modelRuntime, resourceLoader } = session
+// SDK boundary: rebuild only the extension instances. Both sessions use the same isolated
+// project, resource loader, settings and recording provider; never select a fallback model.
+const takeRuntime = Effect.fn("takeRuntime")(function*({ session, cwd, agentDir, inPiHome, transferSession }: Fixture) {
+  const { settingsManager, modelRuntime, resourceLoader, model } = session
+  assert.isDefined(model)
   const services = { cwd, agentDir, settingsManager, modelRuntime, resourceLoader, diagnostics: [] }
-  return Effect.acquireRelease(
-    Effect.sync(() => {
-      const host = new AgentSessionRuntime(session, services, replacement(services, session))
-      transferSession()
+  const runFactory = Effect.runPromiseWith(yield* Effect.context())
+  // Keep construction, ownership transfer and registration of the new finalizer atomic.
+  return yield* Effect.acquireRelease(
+    Effect.gen(function*() {
+      const host = new AgentSessionRuntime(session, services, (target) => runFactory(Effect.gen(function*() {
+        yield* Effect.promise(() => resourceLoader.reload())
+        const next = yield* Effect.promise(() => createAgentSessionFromServices({ ...target, services, model }))
+        return { ...next, services, diagnostics: [] }
+      })))
+      yield* transferSession
       return host
     }),
     (host) => Effect.orDie(inPiHome("quit", () => host.dispose()))
   )
-}
+})
 
-const assertOneHandler = (session: AgentSession) => {
+const assertOneHandler = Effect.fn("assertOneHandler")(function*(session: AgentSession) {
   const { extensions } = session.resourceLoader.getExtensions()
-  for (const event of ["session_start", "session_shutdown"]) {
-    assert.lengthOf(Array.flatMap(extensions, (entry) => entry.handlers.get(event) ?? []), 1)
-  }
-}
+  yield* Effect.forEach(["session_start", "session_shutdown"], (event) => Effect.sync(() => {
+    const counts = Array.map(extensions, (entry) => entry.handlers.get(event)?.length ?? 0)
+    assert.strictEqual(Number.sumAll(counts), 1, `expected one ${event} handler`)
+  }), { discard: true })
+})
 
 layer(NodeServices.layer)("Latitude lifecycle", (it) => {
   it.effect("loads both packaged assets verbatim and binds one instance in print mode", () =>
@@ -57,7 +53,7 @@ layer(NodeServices.layer)("Latitude lifecycle", (it) => {
       assert.isTrue(assets.prompt === (yield* fs.readFileString("docs/reference/latitude.md")))
       assert.isTrue(assets.policy === (yield* fs.readFileString("docs/reference/context-management.md")))
       const recording = yield* openRecording({ extensionFactories: [latitude] })
-      assertOneHandler(recording.session)
+      yield* assertOneHandler(recording.session)
       const blankPolicy = FileSystem.layerNoop({
         readFileString: (path) => Effect.succeed(String.endsWith(path, "latitude.md") ? assets.prompt : " \n")
       })
@@ -80,7 +76,7 @@ layer(NodeServices.layer)("Latitude lifecycle", (it) => {
       assert.deepStrictEqual(yield* Ref.get(events), ["start"])
       yield* inPiHome("rebind", () => session.bindExtensions({ mode: "print" }))
       yield* reload
-      assertOneHandler(session)
+      yield* assertOneHandler(session)
       const reloaded = ["start", "stop", "start", "stop", "start"]
       assert.deepStrictEqual(yield* Ref.get(events), reloaded)
 
@@ -91,7 +87,7 @@ layer(NodeServices.layer)("Latitude lifecycle", (it) => {
         const result = yield* inPiHome("switch", () => runtime.switchSession(target, { cwdOverride: cwd }))
         assert.isFalse(result.cancelled)
         assert.isTrue(runtime.session !== session)
-        assertOneHandler(runtime.session)
+        yield* assertOneHandler(runtime.session)
         assert.deepStrictEqual(yield* Ref.get(events), [...reloaded, "stop", "start"])
       }))
       assert.deepStrictEqual(yield* Ref.get(events), [...reloaded, "stop", "start", "stop"])
@@ -214,7 +210,7 @@ layer(NodeServices.layer)("Latitude lifecycle", (it) => {
       assert.isTrue(run.content === "synthetic forced prompt")
       assert.isTrue(Equal.equals(run.sections, baseline.sections))
       assert.isTrue(run.content === baseline.content)
-      assert.isTrue(declarationsEqual(run.tools, baseline.tools))
+      assert.isTrue(yield* declarationsEqual(run.tools, baseline.tools))
       assert.isTrue(run.user === baseline.user)
     }))
 })

@@ -20,7 +20,7 @@ import {
   SettingsManager,
   type Skill
 } from "@earendil-works/pi-coding-agent"
-import { Array as Arr, Config, Effect, Exit, Fiber, FileSystem, MutableRef, Option, Schema } from "effect"
+import { Array as Arr, Config, Effect, Exit, Fiber, FileSystem, MutableRef, Number, Option, Ref, Schema } from "effect"
 import { vi } from "vitest"
 
 export interface Recording {
@@ -32,7 +32,11 @@ export interface Recording {
   readonly provider: string
 }
 
-export const declarationsEqual = Arr.makeEquivalence(sameTool)
+export const declarationsEqual = Effect.fn("declarationsEqual")(
+  function*(left: ReadonlyArray<Tool>, right: ReadonlyArray<Tool>) {
+    return Arr.makeEquivalence(sameTool)(left, right)
+  }
+)
 
 // Never include Pi exceptions, paths, transcript text or request data in test diagnostics.
 class RecordingError extends Schema.TaggedError<RecordingError, { readonly brand: unique symbol }>()("RecordingError", {
@@ -63,8 +67,8 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
 
   // Isolated Vitest workers, sequential tests only. Even with noSkills, Pi enumerates
   // HOME/.agents. Scope stubs per call so paired recordings never share a home.
-  const pi = <A>(phase: string, run: () => Promise<A>, abort?: () => Promise<void>) =>
-    Effect.acquireUseRelease(
+  const pi = Effect.fnUntraced(function*<A>(phase: string, run: () => Promise<A>, abort?: () => Promise<void>) {
+    return yield* Effect.acquireUseRelease(
       Effect.sync(() =>
         // Freehand uses the OS temp directory for in-memory sessions.
         vi.stubEnv("HOME", agentDir).stubEnv("PI_CODING_AGENT_DIR", agentDir).stubEnv("PI_OFFLINE", "1")
@@ -90,6 +94,7 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
       },
       () => Effect.sync(() => vi.unstubAllEnvs())
     )
+  })
 
   const { installSource } = options
   if (installSource !== undefined) {
@@ -130,8 +135,8 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
     (runtime) => Effect.orDie(pi("dispose models", () => runtime.dispose()))
   )
   // AgentSessionRuntime takes over shutdown and disposal during real session switches.
-  const owned = MutableRef.make(true)
-  const transferSession = () => MutableRef.set(owned, false)
+  const owned = yield* Ref.make(true)
+  const transferSession = Ref.set(owned, false)
   const { session } = yield* Effect.acquireRelease(
     pi("session", () => {
       modelRuntime.registerNativeProvider(faux.provider)
@@ -147,17 +152,17 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
         ...(options.sessionStartEvent === undefined ? {} : { sessionStartEvent: options.sessionStartEvent })
       })
     }),
-    ({ session }) => Effect.sync(() => {
-      if (MutableRef.get(owned)) session.dispose()
+    ({ session }) => Effect.gen(function*() {
+      if (yield* Ref.get(owned)) session.dispose()
     })
   )
   // Pi callbacks are synchronous. Keep only counts/booleans and the current projection.
-  const expected = MutableRef.make(options.expectedStartupError)
+  const expected = MutableRef.make(Option.fromUndefinedOr(options.expectedStartupError))
   const failed = MutableRef.make(false)
   const check = Effect.suspend(() => {
     if (
       resourceLoader.getExtensions().errors.length !== 0 || MutableRef.get(failed) ||
-      MutableRef.get(expected) !== undefined
+      Option.isSome(MutableRef.get(expected))
     ) {
       return Effect.fail(new RecordingError({ phase: "extensions" }))
     }
@@ -169,17 +174,22 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
     return Effect.void
   })
   yield* Effect.addFinalizer(() => Effect.orDie(Effect.gen(function*() {
-    if (!MutableRef.get(owned)) return
+    if (!(yield* Ref.get(owned))) return
     yield* pi("abort", () => session.abort())
     yield* pi("shutdown", () => session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }))
     yield* check
   })))
-  for (const [name, value] of options.flags ?? []) session.extensionRunner.setFlagValue(name, value)
+  yield* Effect.forEach(
+    options.flags ?? [],
+    ([name, value]) => Effect.sync(() => session.extensionRunner.setFlagValue(name, value)),
+    { discard: true }
+  )
   yield* pi("bind", () => session.bindExtensions({
     mode: options.mode ?? "print",
     onError: ({ event, error }) => {
-      if (event === "session_start" && error === MutableRef.get(expected)) MutableRef.set(expected, undefined)
-      else MutableRef.set(failed, true)
+      if (event === "session_start" && Option.contains(MutableRef.get(expected), error)) {
+        MutableRef.set(expected, Option.none())
+      } else MutableRef.set(failed, true)
     }
   }))
   yield* check
@@ -212,7 +222,8 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
     yield* check
     const request = MutableRef.get(captured)
     if (
-      Option.isNone(request) || faux.state.callCount !== previous + 1 || session.getLastAssistantText() !== "recorded"
+      Option.isNone(request) || faux.state.callCount !== Number.increment(previous) ||
+      session.getLastAssistantText() !== "recorded"
     ) {
       return yield* new RecordingError({ phase: "provider response" })
     }
