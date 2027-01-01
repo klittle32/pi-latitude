@@ -1,74 +1,91 @@
 import { contentText, getCurrentSystemMessage } from "@earendil-works/pi-ai"
 import type { ContextWithSystemEvent } from "@earendil-works/pi-coding-agent"
-import { Array as Arr, Hash, Option, String as Str } from "effect"
-import { decidePolicy, type PolicyDecision, policyKey } from "./policy.ts"
-import { type Base, baseText } from "./prompt.ts"
-import type { Assets } from "./runtime.ts"
+import { Array, Effect, Hash, Option, Schema, String } from "effect"
+import { Assets } from "./assets.ts"
+import { decidePolicy, PolicyDecision, policyKey } from "./policy.ts"
+import { Base, baseText } from "./prompt.ts"
+
+const Capability = Schema.Literals(["inactive", "unknown", "active"])
+export const Run = Schema.Struct({
+  base: Schema.Union([Base, Schema.Literal("pending")]),
+  memory: Schema.Union([Capability, Schema.Literal("pending")]),
+  policy: Schema.Union([PolicyDecision, Schema.Literals(["skipped", "pending"])])
+})
+export type Run = typeof Run.Type
+export const pending: Run = { base: "pending", memory: "pending", policy: "pending" }
+
+type Messages = ContextWithSystemEvent["messages"]
+type Plan = {
+  readonly status: Run
+  readonly result: Option.Option<{ messages: Messages }>
+}
 
 // Compatibility fingerprint, not authentication. Freehand 1c20dc9 renders a
 // static section except for the session-specific path. Check the *entire* body
 // after replacing that one value; an unsupported revision fails closed.
-export const capability = (section: string | null | undefined, sessionId: string) => {
-  if (section === undefined || section === null) return "inactive"
-  const mirror = Str.match(section, /\nYour live conversation transcript is mirrored at: ([^\r\n]+)\n/)
-  if (Option.isNone(mirror)) return "unknown"
-  const path = mirror.value[1]
-  if (path === undefined || sessionId === "") return "unknown"
-  const portable = Str.replaceAll(path, "\\", "/")
-  if (
-    !Str.endsWith(portable, `/${sessionId}/transcript.json`) &&
-    !Str.endsWith(portable, `/pi-freehand-memory-${sessionId}/transcript.json`)
-  ) return "unknown"
-  const normalized = Str.replace(section, path, "<path>")
-  return normalized.length === 1650 && Hash.string(normalized) === -757866265 ? "active" : "unknown"
-}
+export const capability = Effect.fn("Latitude.capability")((section: string | null | undefined, sessionId: string) =>
+  Effect.sync((): typeof Capability.Type => {
+    const signal = Option.fromNullishOr(section)
+    if (Option.isNone(signal)) return "inactive"
+    const path = String.match(signal.value, /\nYour live conversation transcript is mirrored at: ([^\r\n]+)\n/).pipe(
+      Option.flatMap(Array.get(1))
+    )
+    if (Option.isNone(path) || sessionId === "") return "unknown"
+    const portable = String.replaceAll(path.value, "\\", "/")
+    if (
+      !String.endsWith(portable, `/${sessionId}/transcript.json`) &&
+      !String.endsWith(portable, `/pi-freehand-memory-${sessionId}/transcript.json`)
+    ) return "unknown"
+    const normalized = String.replace(signal.value, path.value, "<path>")
+    return String.length(normalized) === 1650 && Hash.string(normalized) === -757866265 ? "active" : "unknown"
+  })
+)
 
-export interface Run {
-  readonly base: Base | "pending"
-  readonly memory: ReturnType<typeof capability> | "pending"
-  readonly policy: PolicyDecision | "skipped" | "pending"
-}
+// A later null is a declaration too: injecting earlier would let it erase the policy.
+const lastDeclaration = Effect.fn("Latitude.lastDeclaration")((messages: Messages, key: string) =>
+  Effect.sync(() => Array.findLast(messages, (m) => m.role === "system" && m.sections?.[key] !== undefined))
+)
 
-export const pending: Run = { base: "pending", memory: "pending", policy: "pending" }
-type Messages = ContextWithSystemEvent["messages"]
-
-export const project = (messages: Messages, sessionId: string, base: Run["base"], assets: Assets["Service"]): {
-  readonly status: Run
-  readonly result?: { messages: Messages }
-} => {
+export const project = Effect.fn("Latitude.project")(function*(
+  messages: Messages,
+  sessionId: string,
+  base: Run["base"]
+): Effect.fn.Return<Plan, never, Assets> {
   const current = getCurrentSystemMessage(messages)
-  const sections = current?.sections
-  const memory = capability(sections?.freehand, sessionId)
-  const skipped: Run = { base, memory, policy: "skipped" }
-  if (current === undefined || sections === undefined || (base !== "latitude" && base !== "default")) {
-    return { status: skipped }
-  }
-  if (base === "latitude" ? sections.preamble !== baseText(assets.prompt, false) : sections.rules === undefined) {
-    return { status: { ...skipped, base: "custom" } }
-  }
-  if (memory !== "active") return { status: skipped }
+  const memory = yield* capability(current?.sections?.freehand, sessionId)
+  const skipped: Plan = { status: { base, memory, policy: "skipped" }, result: Option.none() }
+  if (current?.sections === undefined || (base !== "latitude" && base !== "default")) return skipped
 
-  const policy = decidePolicy(assets.policy, sections, contentText(current.content))
-  // Rewrite only the current declaration, on a copy. Earlier sections, messages,
-  // metadata and executable tool deltas stay in place. A later null also counts
-  // as a declaration: it must not erase our newly projected policy.
-  const preamble = Arr.findLast(messages, (m) => m.role === "system" && m.sections?.preamble !== undefined)
-  const slot = Arr.findLast(messages, (m) => m.role === "system" && m.sections?.[policyKey] !== undefined)
-  if (Option.isNone(preamble)) return { status: skipped }
+  const { sections } = current
+  const assets = yield* Assets
+  const owned = base === "latitude"
+    ? sections.preamble === (yield* baseText(assets.prompt, false))
+    : sections.rules !== undefined
+  if (!owned) return { ...skipped, status: { ...skipped.status, base: "custom" } }
+  if (memory !== "active") return skipped
+
+  const preamble = yield* lastDeclaration(messages, "preamble")
+  if (Option.isNone(preamble)) return skipped
+  const slot = yield* lastDeclaration(messages, policyKey)
   const target = Option.getOrElse(slot, () => preamble.value)
-  const projected = Arr.map(messages, (message) => {
+  const policy = yield* decidePolicy(assets.policy, sections, contentText(current.content))
+  const upgrade = base === "latitude" ? Option.some(yield* baseText(assets.prompt, true)) : Option.none()
+
+  // Rewrite only the current declarations, on a copy. Earlier sections, messages,
+  // metadata and executable tool deltas stay in place.
+  const projected = Array.map(messages, (message) => {
     if (message.role !== "system") return message
-    const replace = base === "latitude" && message === preamble.value
+    const replace = message === preamble.value && Option.isSome(upgrade)
     const inject = message === target && policy === "inject"
     if (!replace && !inject) return message
     return {
       ...message,
       sections: {
         ...message.sections,
-        ...(replace ? { preamble: baseText(assets.prompt, true) } : {}),
+        ...(replace ? { preamble: upgrade.value } : {}),
         ...(inject ? { [policyKey]: `<${policyKey}>\n${assets.policy}\n</${policyKey}>` } : {})
       }
     }
   })
-  return { status: { base, memory, policy }, result: { messages: projected } }
-}
+  return { status: { base, memory, policy }, result: Option.some({ messages: projected }) }
+})
