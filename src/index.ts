@@ -2,18 +2,20 @@ import type { ExtensionFactory } from "@earendil-works/pi-coding-agent"
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem"
 import * as NodePath from "@effect/platform-node/NodePath"
 import { Effect, Layer, Ref, Schema } from "effect"
-import { select } from "./config.ts"
+import { Flag, select } from "./config.ts"
 import { inspect } from "./inspection.ts"
 import { project } from "./projection.ts"
 import { baseText, selectBase } from "./prompt.ts"
 import { Assets, makeLifetime, type StartupError, Status, turnStatus } from "./runtime.ts"
 
-class InvalidProfile extends Schema.TaggedError<InvalidProfile, { readonly brand: unique symbol }>()(
-  "InvalidProfile",
-  {}
+class InvalidFlag extends Schema.TaggedError<InvalidFlag, { readonly brand: unique symbol }>()(
+  "InvalidFlag",
+  { flag: Flag }
 ) {
   override get message() {
-    return "Invalid --latitude-profile. Use latitude or default, or --latitude-off."
+    return this.flag === "latitude-off"
+      ? "Invalid --latitude-off. Use a boolean or omit the flag."
+      : "Invalid --latitude-profile. Use latitude or default, or --latitude-off."
   }
 }
 
@@ -41,7 +43,7 @@ export const makeLatitude = (assets: Layer.Layer<Assets, StartupError>): Extensi
     const choice = yield* selection
     if (choice._tag === "Enabled") return yield* lifetime.start
     yield* lifetime.shutdown
-    if (choice._tag === "Invalid") return yield* new InvalidProfile()
+    if (choice._tag === "Invalid") return yield* new InvalidFlag({ flag: choice.flag })
     return undefined
   })))
   pi.on("session_shutdown", () => Effect.runPromise(lifetime.shutdown))
