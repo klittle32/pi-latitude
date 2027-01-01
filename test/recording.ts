@@ -93,6 +93,9 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
     })),
     (runtime) => Effect.orDie(pi("dispose models", () => runtime.dispose()))
   )
+  // AgentSessionRuntime takes over shutdown and disposal during real session switches.
+  const owned = MutableRef.make(true)
+  const transferSession = () => MutableRef.set(owned, false)
   const { session } = yield* Effect.acquireRelease(
     pi("session", () => {
       modelRuntime.registerNativeProvider(faux.provider)
@@ -108,7 +111,9 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
         ...(options.sessionStartEvent === undefined ? {} : { sessionStartEvent: options.sessionStartEvent })
       })
     }),
-    ({ session }) => Effect.sync(() => session.dispose())
+    ({ session }) => Effect.sync(() => {
+      if (MutableRef.get(owned)) session.dispose()
+    })
   )
   // Pi callbacks are synchronous. Keep only counts/booleans and the current projection.
   const expected = MutableRef.make(options.expectedStartupError)
@@ -128,6 +133,7 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
     return Effect.void
   })
   yield* Effect.addFinalizer(() => Effect.orDie(Effect.gen(function*() {
+    if (!MutableRef.get(owned)) return
     yield* pi("abort", () => session.abort())
     yield* pi("shutdown", () => session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }))
     yield* check
@@ -176,5 +182,5 @@ export const openRecording = Effect.fn("openRecording")(function*(options: {
     return request.value
   })
   const reload = Effect.andThen(pi("reload", () => session.reload()), check)
-  return { cwd, agentDir, session, prompt, reload, inPiHome: pi }
+  return { cwd, agentDir, session, prompt, reload, inPiHome: pi, transferSession }
 })

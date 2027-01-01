@@ -1,4 +1,14 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent"
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem"
+import * as NodePath from "@effect/platform-node/NodePath"
+import { Effect, Layer } from "effect"
+import { Assets, makeLifetime, type StartupError } from "./runtime.ts"
 
-/** Discovery fixture only. No prompt changes or lifecycle hooks until the adapter is implemented. */
-export default function latitude(_pi: ExtensionAPI): void {}
+/** Pi awaits these callbacks and reports rejected, sanitized startup errors even in print mode. */
+export const makeLatitude = (assets: Layer.Layer<Assets, StartupError>): ExtensionFactory => (pi) => {
+  const lifetime = Effect.runSync(makeLifetime(assets))
+  pi.on("session_start", () => Effect.runPromise(lifetime.start))
+  pi.on("session_shutdown", () => Effect.runPromise(lifetime.shutdown))
+}
+
+export default makeLatitude(Assets.layer.pipe(Layer.provide(Layer.merge(NodeFileSystem.layer, NodePath.layer))))
