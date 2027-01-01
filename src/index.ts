@@ -46,11 +46,11 @@ export const makeLatitude = (assets: Layer.Layer<Assets, StartupError>): Extensi
         return yield* Ref.set(status, { ...pending, base })
       })))
   )
-  pi.on("context_with_system", ({ messages }) =>
+  pi.on("context_with_system", ({ messages }, ctx) =>
     Effect.runPromise(lifetime.use(Effect.gen(function*() {
       const status = yield* Status
       const { base } = yield* Ref.get(status)
-      const plan = project(messages, base, yield* Assets)
+      const plan = project(messages, ctx.sessionManager.getSessionId(), base, yield* Assets)
       yield* Ref.set(status, plan.status)
       return plan.result
     }))))

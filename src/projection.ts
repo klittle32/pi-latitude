@@ -1,21 +1,26 @@
 import { contentText, getCurrentSystemMessage } from "@earendil-works/pi-ai"
 import type { ContextWithSystemEvent } from "@earendil-works/pi-coding-agent"
-import { Array as Arr, Option, Schema } from "effect"
+import { Array as Arr, Hash, Option, String as Str } from "effect"
 import { decidePolicy, type PolicyDecision, policyKey } from "./policy.ts"
 import { type Base, baseText } from "./prompt.ts"
 import type { Assets } from "./runtime.ts"
 
-// Recognize the pinned peer's structured contract, never a command, project
-// instruction, transcript path on disk, or a section from an earlier turn.
-const recognized = Schema.is(Schema.String.check(
-  Schema.isPattern(/^<freehand>\nAutomatic context compaction is disabled\. You own your context window\.\n/),
-  Schema.isPattern(/\nYour live conversation transcript is mirrored at: .+[/\\]transcript\.json\n/),
-  Schema.isPattern(/\n- A `\[freehand\]` resource meter is appended to tool outputs [^\n]+\n<\/freehand>$/)
-))
-
-export const capability = (section: string | null | undefined) => {
+// Compatibility fingerprint, not authentication. Freehand 1c20dc9 renders a
+// static section except for the session-specific path. Check the *entire* body
+// after replacing that one value; an unsupported revision fails closed.
+export const capability = (section: string | null | undefined, sessionId: string) => {
   if (section === undefined || section === null) return "inactive"
-  return recognized(section) ? "active" : "unknown"
+  const mirror = Str.match(section, /\nYour live conversation transcript is mirrored at: ([^\r\n]+)\n/)
+  if (Option.isNone(mirror)) return "unknown"
+  const path = mirror.value[1]
+  if (path === undefined || sessionId === "") return "unknown"
+  const portable = Str.replaceAll(path, "\\", "/")
+  if (
+    !Str.endsWith(portable, `/${sessionId}/transcript.json`) &&
+    !Str.endsWith(portable, `/pi-freehand-memory-${sessionId}/transcript.json`)
+  ) return "unknown"
+  const normalized = Str.replace(section, path, "<path>")
+  return normalized.length === 1650 && Hash.string(normalized) === -757866265 ? "active" : "unknown"
 }
 
 export interface Run {
@@ -27,13 +32,13 @@ export interface Run {
 export const pending: Run = { base: "pending", memory: "pending", policy: "pending" }
 type Messages = ContextWithSystemEvent["messages"]
 
-export const project = (messages: Messages, base: Run["base"], assets: Assets["Service"]): {
+export const project = (messages: Messages, sessionId: string, base: Run["base"], assets: Assets["Service"]): {
   readonly status: Run
   readonly result?: { messages: Messages }
 } => {
   const current = getCurrentSystemMessage(messages)
   const sections = current?.sections
-  const memory = capability(sections?.freehand)
+  const memory = capability(sections?.freehand, sessionId)
   const skipped: Run = { base, memory, policy: "skipped" }
   if (current === undefined || sections === undefined || (base !== "latitude" && base !== "default")) {
     return { status: skipped }
