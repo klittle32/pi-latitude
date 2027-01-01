@@ -14,6 +14,10 @@ The log shows space recovery, not necessarily recall or better work. Some large 
 4. Report task correctness and continuity first. Then report peak context, turns above thresholds, validation failures, recoveries, native compactions, overflows, duration, cost and cache reuse. Use provider totals around edits for net changes; do not equate estimates with exact savings. No cache-hit target.
 5. Block release on lost required facts, false capability claims or unexpected prompt/tool changes. Publish only sanitized aggregate results, limitations and reproduction steps. Reuse this protocol for integrated memory.
 
+## Live model pilot
+
+The [Astra xhigh pilot](astra-pilot.md) used half Pi's default context window. All six short synthetic sessions passed. Both Freehand arms reduced subsequent request input substantially; the non-peer arms also returned correct answers. This does not establish a quality advantage or long-session continuity.
+
 ## Companion evidence before model evaluation
 
 The development fixtures use Pi 1.12.0 and real Freehand 0.1.0 at `1c20dc9`. The [verified baseline](https://github.com/klittle32/pi-latitude/actions/runs/53177766699) passed 78 tests. These include synthetic provider comparisons, tool changes, first and repeated turns in both orders, reload, in-memory resume, a real switch to a disabled session, CLI flag precedence and inspection. The real peer appended a meter to a synthetic tool result when active. See [normalization rules](architecture.md) and [how to reproduce](../.agents/skills/verify-latitude/SKILL.md).

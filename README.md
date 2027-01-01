@@ -4,7 +4,7 @@
 
 Latitude is a Pi extension that replaces the stock instructions with a [short prompt](docs/reference/latitude.md). When it recognizes active [Freehand](https://github.com/shovon/pi-freehand-memory), it also supplies [context management guidance](docs/reference/context-management.md). Latitude doesn't write transcripts, add tools or manage compaction.
 
-**Development preview, not an npm release.** The companion has passed synthetic provider, lifecycle and installation checks. We haven't established whether it improves task quality or long-session recall. See [evidence and limitations](docs/research.md) and the [release milestone](https://github.com/klittle32/pi-latitude/milestone/5).
+**Development preview, not an npm release.** The companion has passed synthetic provider, lifecycle and installation checks. A [small Astra xhigh pilot](docs/astra-pilot.md) also exercised real model-initiated cleanups. We haven't established whether it improves task quality or long-session recall. See [evidence and limitations](docs/research.md) and the [release milestone](https://github.com/klittle32/pi-latitude/milestone/5).
 
 ## Try the preview
 
