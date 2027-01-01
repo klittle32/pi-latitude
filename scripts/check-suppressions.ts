@@ -38,7 +38,7 @@ const checkFile = Effect.fn("checkFile")(function*(root: string, file: string) {
   const text = yield* fs.readFileString(file)
   const checks = yield* Effect.all([
     suppressionProblems(text, relative),
-    bannedEffectProblems(text),
+    bannedEffectProblems(text, relative),
     standardProblems(relative, text)
   ])
   return Arr.map(Arr.flatten(checks), (problem) => `${relative}:${problem.line}: ${problem.message}`)

@@ -20,8 +20,8 @@ import {
   SettingsManager,
   type Skill
 } from "@earendil-works/pi-coding-agent"
+import { vi } from "@effect/vitest"
 import { Array as Arr, Config, Effect, Exit, Fiber, FileSystem, MutableRef, Number, Option, Ref, Schema } from "effect"
-import { vi } from "vitest"
 
 export interface Recording {
   readonly content: string
