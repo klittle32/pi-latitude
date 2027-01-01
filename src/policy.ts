@@ -1,41 +1,49 @@
-import { Array, Record, String } from "effect"
+import { Array, Effect, Option, Predicate, Record, Schema, String, Tuple } from "effect"
 
 export const policyKey = "latitude_policy"
-export type PolicyDecision = "inject" | "duplicate" | "conflict"
+export const PolicyDecision = Schema.Literals(["inject", "duplicate", "conflict"])
+export type PolicyDecision = typeof PolicyDecision.Type
 
 // Compare whole lines without changing the bytes used for injection.
-const lines = (text: string) => Array.map(String.split(String.trimEnd(text), /\r\n?|\n/), String.trimEnd)
+const lines = Effect.fnUntraced(function*(text: string) {
+  return Array.map(String.split(String.trimEnd(text), /\r\n?|\n/), String.trimEnd)
+})
 
-// A nested Markdown heading can signal a competing policy, but not an exact copy.
-const sameHeading = (line: string, heading: string) => {
-  const title = String.replace(line, /^ {0,3}#{1,6}[ \t]+/, "# ")
-  return title === heading ||
-    (String.startsWith(title, heading) && /^[ \t]+#+$/.test(String.slice(title, heading.length)))
-}
+const decideSource = Effect.fnUntraced(function*(
+  canonical: Array.NonEmptyReadonlyArray<string>,
+  key: string,
+  source: string
+): Effect.fn.Return<PolicyDecision> {
+  const heading = Array.headNonEmpty(canonical)
+  const input = yield* lines(source)
+  const decision = Array.reduce<string, PolicyDecision>(input, "inject", (previous, line, start) => {
+    if (previous === "conflict") return previous
+    // A nested Markdown heading can signal a competing policy, but not an exact copy.
+    const title = String.replace(line, /^ {0,3}#{1,6}[ \t]+/, "# ")
+    const sameHeading = title === heading || (String.startsWith(title, heading) &&
+      Option.isSome(String.match(String.slice(title, String.length(heading)), /^[ \t]+#+$/)))
+    if (!sameHeading) return previous
+    const exact = Array.every(
+      canonical,
+      (expected, offset) => Option.contains(Array.get(input, start + offset), expected)
+    )
+    return exact ? "duplicate" : "conflict"
+  })
+  return key === policyKey && decision === "inject" ? "conflict" : decision
+})
 
-export const decidePolicy = (
+export const decidePolicy = Effect.fn("Latitude.decidePolicy")(function*(
   policy: string,
   sections: Readonly<Record<string, string | null>>,
   content: string
-): PolicyDecision => {
-  const canonical = lines(policy)
-  const heading = canonical[0]
-  const sources: ReadonlyArray<readonly [string, string | null]> = [["", content], ...Record.toEntries(sections)]
-  let duplicate = false
+): Effect.fn.Return<PolicyDecision> {
+  const canonical = yield* lines(policy)
+  const active = Record.filter(sections, Predicate.isNotNull)
+  const sources = Array.prepend(Record.toEntries(active), Tuple.make("", content))
 
-  // Never join different sources into a match. A conflicting heading anywhere wins,
-  // even if another file or section already includes the canonical policy.
-  for (const [key, source] of sources) {
-    if (source === null) continue
-    const input = lines(source)
-    let found = false
-    for (const [start, line] of input.entries()) {
-      if (!sameHeading(line, heading)) continue
-      if (!Array.every(canonical, (expected, offset) => input[start + offset] === expected)) return "conflict"
-      found = true
-    }
-    if (key === policyKey && !found) return "conflict"
-    duplicate ||= found
-  }
-  return duplicate ? "duplicate" : "inject"
-}
+  // Never join sources into a match. A conflict anywhere wins over an exact copy.
+  return yield* Effect.reduce(sources, (): PolicyDecision => "inject", (previous, [key, source]) => {
+    if (previous === "conflict") return Effect.succeed(previous)
+    return Effect.map(decideSource(canonical, key, source), (next) => next === "inject" ? previous : next)
+  })
+})
