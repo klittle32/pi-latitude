@@ -1,4 +1,5 @@
-import { Array as Arr, Effect, HashSet, Option, Schema, String as Str } from "effect"
+import { Array as Arr, Effect, Option, Schema, String as Str } from "effect"
+import { parseSync } from "oxc-parser"
 
 const COMMENT_LINE_DIRECTIVE =
   /(?:^|\n)\s*(?:\*\s*)?(oxlint-disable(?:-next-line|-line)?|eslint-disable(?:-next-line|-line)?|@effect-diagnostics(?:-next-line)?|@ts-expect-error|@ts-ignore|@ts-nocheck)/g
@@ -18,157 +19,15 @@ export type SuppressionProblem = typeof SuppressionProblem.Type
 const CommentSpan = Schema.Struct({ line: Schema.Int, text: Schema.String })
 type CommentSpan = typeof CommentSpan.Type
 
-const REGEX_KEYWORDS = HashSet.fromIterable([
-  "return",
-  "throw",
-  "case",
-  "void",
-  "typeof",
-  "delete",
-  "await",
-  "yield",
-  "else",
-  "do",
-  "in",
-  "of",
-  "instanceof"
-])
-
-// Keep the recursive lexer and its cursors local to a single execution, not a fiber step per character.
-export const commentSpans = Effect.fn("commentSpans")((source: string) => Effect.sync(() => {
-  const found: Array<CommentSpan> = []
-  let index = 0
-  let line = 1
-  let canRegex = true
-
-  const scanCode = (stopOnBrace: boolean) => {
-    let depth = 0
-    while (index < source.length) {
-      const char = source[index] ?? ""
-      const next = source[index + 1]
-      if (stopOnBrace && char === "}" && depth === 0) {
-        index++
-        return
-      }
-      if (char === "{") {
-        depth++
-        canRegex = true
-        index++
-        continue
-      }
-      if (char === "}") {
-        depth = Math.max(0, depth - 1)
-        canRegex = false
-        index++
-        continue
-      }
-      if (char === "\n") {
-        line++
-        canRegex = true
-        index++
-        continue
-      }
-      if (char === " " || char === "\t" || char === "\r") {
-        index++
-        continue
-      }
-      if (char === "/" && next === "/") {
-        const startLine = line
-        index += 2
-        let text = ""
-        while (index < source.length && source[index] !== "\n") text += source[index++]
-        found.push({ line: startLine, text })
-        canRegex = true
-        continue
-      }
-      if (char === "/" && next === "*") {
-        const startLine = line
-        index += 2
-        let text = ""
-        while (index < source.length && !(source[index] === "*" && source[index + 1] === "/")) {
-          if (source[index] === "\n") line++
-          text += source[index++]
-        }
-        index = Math.min(source.length, index + 2)
-        found.push({ line: startLine, text })
-        canRegex = true
-        continue
-      }
-      if (canRegex && char === "/") {
-        index++
-        while (index < source.length && source[index] !== "\n") {
-          if (source[index] === "\\") {
-            index += 2
-            continue
-          }
-          if (source[index] === "[") {
-            index++
-            while (index < source.length && source[index] !== "]" && source[index] !== "\n") {
-              index += source[index] === "\\" ? 2 : 1
-            }
-            continue
-          }
-          if (source[index] === "/") {
-            index++
-            break
-          }
-          index++
-        }
-        while (index < source.length && /[a-z]/i.test(source[index] ?? "")) index++
-        canRegex = false
-        continue
-      }
-      if (char === "\"" || char === "'") {
-        const quote = char
-        index++
-        while (index < source.length && source[index] !== quote && source[index] !== "\n") {
-          index += source[index] === "\\" ? 2 : 1
-        }
-        if (source[index] === quote) index++
-        canRegex = false
-        continue
-      }
-      if (char === "`") {
-        index++
-        while (index < source.length) {
-          if (source[index] === "\\") {
-            index += 2
-            continue
-          }
-          if (source[index] === "`") {
-            index++
-            break
-          }
-          if (source[index] === "$" && source[index + 1] === "{") {
-            index += 2
-            scanCode(true)
-            continue
-          }
-          if (source[index] === "\n") line++
-          index++
-        }
-        canRegex = false
-        continue
-      }
-      if (/[A-Za-z_$]/.test(char)) {
-        let word = ""
-        while (index < source.length && /[A-Za-z0-9_$]/.test(source[index] ?? "")) word += source[index++]
-        canRegex = HashSet.has(REGEX_KEYWORDS, word)
-        continue
-      }
-      if (/[0-9]/.test(char)) {
-        while (index < source.length && /[0-9A-Za-z_.]/.test(source[index] ?? "")) index++
-        canRegex = false
-        continue
-      }
-      canRegex = Str.includes("([{:;,=!?+-~*%&|^<>", char)
-      index++
-    }
-  }
-
-  scanCode(false)
-  return found
-}))
+// The parser distinguishes real comments from text in strings, regular
+// expressions and template literals. Offsets are JavaScript string indices.
+export const commentSpans = Effect.fn("Latitude.commentSpans")(function*(source: string, relative = "fixture.ts") {
+  const { comments } = parseSync(relative, source)
+  return Arr.map(comments, ({ start, value }): CommentSpan => ({
+    line: Arr.length(Str.split(Str.slice(source, 0, start), "\n")),
+    text: value
+  }))
+})
 
 const directiveProblem = Effect.fnUntraced(function*(
   line: number,
@@ -207,8 +66,8 @@ const directiveProblem = Effect.fnUntraced(function*(
     : Option.some({ line, message: `${directive} needs a reason after --` })
 })
 
-export const suppressionProblems = Effect.fn("suppressionProblems")(function*(source: string) {
-  const comments = yield* commentSpans(source)
+export const suppressionProblems = Effect.fn("suppressionProblems")(function*(source: string, relative = "fixture.ts") {
+  const comments = yield* commentSpans(source, relative)
   const problems = yield* Effect.forEach(
     comments,
     ({ line, text }) =>

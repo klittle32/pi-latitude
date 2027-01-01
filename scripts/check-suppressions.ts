@@ -37,7 +37,7 @@ const checkFile = Effect.fn("checkFile")(function*(root: string, file: string) {
   const relative = Arr.join(Str.split(path.relative(root, file), path.sep), "/")
   const text = yield* fs.readFileString(file)
   const checks = yield* Effect.all([
-    suppressionProblems(text),
+    suppressionProblems(text, relative),
     bannedEffectProblems(text),
     standardProblems(relative, text)
   ])
