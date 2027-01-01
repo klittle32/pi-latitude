@@ -1,4 +1,5 @@
 import { Context, Effect, FileSystem, Layer, ManagedRuntime, Option, Path, Ref, Schema, Semaphore } from "effect"
+import { pending, type Run } from "./projection.ts"
 import { hasSingleMeter } from "./prompt.ts"
 
 const AssetName = Schema.Literals(["latitude.md", "context-management.md"])
@@ -35,9 +36,13 @@ export class Assets extends Context.Service<Assets, {
   )
 }
 
+export class Status extends Context.Service<Status, Ref.Ref<Run>>()("pi-latitude/runtime/Status") {
+  static readonly layer = Layer.effect(Status, Ref.make(pending))
+}
+
 // One owner per extension instance, including SDK hosts that bind the same instance again.
 export const makeLifetime = Effect.fn("Latitude.makeLifetime")(function*(layer: Layer.Layer<Assets, StartupError>) {
-  const active = yield* Ref.make(Option.none<ManagedRuntime.ManagedRuntime<Assets, StartupError>>())
+  const active = yield* Ref.make(Option.none<ManagedRuntime.ManagedRuntime<Assets | Status, StartupError>>())
   const gate = yield* Semaphore.make(1)
   const close = Effect.gen(function*() {
     const previous = yield* Ref.getAndSet(active, Option.none())
@@ -45,12 +50,12 @@ export const makeLifetime = Effect.fn("Latitude.makeLifetime")(function*(layer: 
   })
   const start = Effect.gen(function*() {
     yield* close
-    const runtime = ManagedRuntime.make(layer)
+    const runtime = ManagedRuntime.make(Layer.merge(layer, Status.layer))
     // ManagedRuntime caches failed builds too. Only publish a fully initialized session.
     yield* runtime.contextEffect.pipe(Effect.onError(() => runtime.disposeEffect))
     yield* Ref.set(active, Option.some(runtime))
   })
-  const use = <A>(action: Effect.Effect<A, never, Assets>) =>
+  const use = <A>(action: Effect.Effect<A, never, Assets | Status>) =>
     gate.withPermit(Effect.gen(function*() {
       const current = yield* Ref.get(active)
       if (Option.isNone(current)) return undefined
