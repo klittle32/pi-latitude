@@ -28,6 +28,7 @@
     "@effect/vitest": "4.2.3",
     "@types/node": "26.6.12",
     "dprint": "0.67.2",
+    "oxc-parser": "0.164.0",
     "oxlint": "1.100.0",
     "oxlint-tsgolint": "7.1.2000",
     "pi-freehand-memory": "github:shovon/pi-freehand-memory#1c20dc9cf46e66cb82d0d0e6b6f20de312d07d77",
