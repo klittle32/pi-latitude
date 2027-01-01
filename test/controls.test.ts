@@ -21,11 +21,13 @@ const peer: ExtensionFactory = (pi) => {
 
 // Compare ordered provider sections, not flattened XML. Only the verified disposable cwd differs:
 // leave wrappers, whitespace, other paths and the unwrapped preamble byte-for-byte intact.
-const sameRequest = (left: Recording, right: Recording) =>
-  left.content === right.content && left.user === right.user && left.model === right.model &&
-  left.provider === right.provider && declarationsEqual(left.tools, right.tools) &&
-  Equal.equals(Record.keys(left.sections), Record.keys(right.sections)) &&
-  Array.every(Record.keys(left.sections), (key) => key === "cwd" || left.sections[key] === right.sections[key])
+const sameRequest = Effect.fn("sameRequest")(function*(left: Recording, right: Recording) {
+  const keys = Record.keys(left.sections)
+  return left.content === right.content && left.user === right.user && left.model === right.model &&
+    left.provider === right.provider && (yield* declarationsEqual(left.tools, right.tools)) &&
+    Equal.equals(keys, Record.keys(right.sections)) &&
+    Array.every(keys, (key) => key === "cwd" || left.sections[key] === right.sections[key])
+})
 
 // Exercise Pi's CLI parser and the same resource-loader inputs as main.js, without starting a CLI process.
 // Close each disposable session before opening another, including its worker-local home overrides.
@@ -96,7 +98,7 @@ const recordControl = Effect.fnUntraced(function*(input: {
   assert.deepStrictEqual(Array.map(request.tools, (tool) => tool.name), ["read", "grep"])
   if (repeat) {
     const next = yield* prompt(user)
-    assert.isTrue(sameRequest(request, next) && next.sections.cwd === sections.cwd, "second turn drifted")
+    assert.isTrue((yield* sameRequest(request, next)) && next.sections.cwd === sections.cwd, "second turn drifted")
   }
   if (projectPrompt !== undefined) {
     assert.isTrue((yield* fs.readFileString(file)) === projectPrompt, "project prompt file changed")
@@ -104,12 +106,12 @@ const recordControl = Effect.fnUntraced(function*(input: {
   return request
 }, Effect.scoped)
 
-const assertPreserved = (stock: Recording, other: Recording) => {
-  assert.isTrue(declarationsEqual(stock.tools, other.tools), "ordered executable tool declarations changed")
-  for (const key of ["addendum", "skills", "model", "inventory"]) {
+const assertPreserved = Effect.fn("assertPreserved")(function*(stock: Recording, other: Recording) {
+  assert.isTrue(yield* declarationsEqual(stock.tools, other.tools), "ordered executable tool declarations changed")
+  yield* Effect.forEach(["addendum", "skills", "model", "inventory"], (key) => Effect.sync(() => {
     assert.isTrue(other.sections[key] === stock.sections[key], `${key} changed`)
-  }
-}
+  }), { discard: true })
+})
 
 layer(NodeServices.layer)("Pi provider controls", (it) => {
   it.effect("--system-prompt replaces default prose, not tool declarations or unrelated sections", () =>
@@ -129,11 +131,11 @@ layer(NodeServices.layer)("Pi provider controls", (it) => {
       assert.isTrue(String.includes(stock.sections.tools ?? "", "- read: Read file contents"))
       assert.isTrue(String.includes(stock.sections.rules ?? "", "Be concise in your responses"))
       assert.isTrue(String.includes(stock.sections.docs ?? "", "Pi documentation"))
-      for (const arm of [custom, manual]) {
+      yield* Effect.forEach([custom, manual], (arm) => Effect.gen(function*() {
         assert.deepStrictEqual(Record.keys(arm.sections), ["preamble", ...shared])
         assert.isTrue(arm.sections.preamble === reference, "CLI preamble differs from file bytes")
-        assertPreserved(stock, arm)
-      }
+        yield* assertPreserved(stock, arm)
+      }), { discard: true })
 
       const project = `<project_instructions path="/fixture/AGENTS.md">\n${instructions}\n</project_instructions>`
       const policyFile = `<project_instructions path="/fixture/project/AGENTS.md">\n${policy}\n</project_instructions>`
@@ -161,40 +163,46 @@ layer(NodeServices.layer)("Pi provider controls", (it) => {
       const expected = Array.join(kept, separator)
       const cli = yield* recordControl({ cliPrompt: expected })
       assert.isTrue(cli.sections.preamble === expected, "meter-free CLI control changed")
-      for (const extensions of [[peer, latitude], [latitude, peer]]) {
+      yield* Effect.forEach([[peer, latitude], [latitude, peer]], (extensions) => Effect.gen(function*() {
         const companion = yield* recordControl({ extensions, repeat: true })
         assert.isTrue(companion.sections.preamble === expected, "meter-free preamble differs")
-        assert.isTrue(sameRequest(cli, companion), "companion differs from CLI control")
-      }
+        assert.isTrue(yield* sameRequest(cli, companion), "companion differs from CLI control")
+      }), { discard: true })
     }))
 
   it.effect("rejects a dropped peer section or tool even when the preamble matches", () =>
     Effect.gen(function*() {
       const control = yield* recordControl({})
-      assert.isTrue(sameRequest(control, control))
-      assert.isFalse(sameRequest(control, { ...control, sections: Record.remove(control.sections, "inventory") }))
-      assert.isFalse(sameRequest(control, { ...control, tools: Array.drop(control.tools, 1) }))
+      assert.isTrue(yield* sameRequest(control, control))
+      assert.isFalse(
+        yield* sameRequest(control, { ...control, sections: Record.remove(control.sections, "inventory") })
+      )
+      assert.isFalse(yield* sameRequest(control, { ...control, tools: Array.drop(control.tools, 1) }))
     }))
 
   it.effect("preserves explicit CLI text and trusted project SYSTEM.md, including an empty file", () =>
     Effect.gen(function*() {
       const cliPrompt = "Use item numbers.  \r\n"
       const projectText = "Inspect the west shelf first.  \r\n"
-      for (const input of [{ cliPrompt }, { projectPrompt: projectText }, { projectPrompt: "" }]) {
-        const control = yield* recordControl(input)
-        const companion = yield* recordControl({ ...input, extensions: [latitude, peer] })
-        // Pi renders stock prose for an empty customPrompt, but Latitude must still leave it alone.
-        const explicit = input.cliPrompt ?? input.projectPrompt
-        if (explicit === "") assert.isTrue(control.sections.tools !== undefined, "expected stock prose")
-        else assert.isTrue(control.sections.preamble === explicit, "explicit control not loaded")
-        assert.isTrue(sameRequest(control, companion), "explicit prompt or unrelated input changed")
-      }
+      yield* Effect.forEach(
+        [{ cliPrompt }, { projectPrompt: projectText }, { projectPrompt: "" }],
+        (input) => Effect.gen(function*() {
+          const control = yield* recordControl(input)
+          const companion = yield* recordControl({ ...input, extensions: [latitude, peer] })
+          // Pi renders stock prose for an empty customPrompt, but Latitude must still leave it alone.
+          const explicit = input.cliPrompt ?? input.projectPrompt
+          if (explicit === "") assert.isTrue(control.sections.tools !== undefined, "expected stock prose")
+          else assert.isTrue(control.sections.preamble === explicit, "explicit control not loaded")
+          assert.isTrue(yield* sameRequest(control, companion), "explicit prompt or unrelated input changed")
+        }),
+        { discard: true }
+      )
     }))
 
   it.effect("respects an earlier extension's opaque forced prompt, even when empty", () =>
     Effect.gen(function*() {
       const baseline = yield* recordControl({})
-      for (const systemPrompt of ["Use the previous inventory.  \n", ""]) {
+      yield* Effect.forEach(["Use the previous inventory.  \n", ""], (systemPrompt) => Effect.gen(function*() {
         const force: ExtensionFactory = (pi) => {
           pi.on("before_agent_start", () => ({ systemPrompt }))
         }
@@ -210,7 +218,7 @@ layer(NodeServices.layer)("Pi provider controls", (it) => {
         assert.isTrue(MutableRef.get(untouched), "changed prompt options beneath force")
         assert.isTrue(request.content === systemPrompt, "forced content changed")
         assert.strictEqual(Record.size(request.sections), 0)
-        assert.isTrue(declarationsEqual(baseline.tools, request.tools), "forced tools changed")
-      }
+        assert.isTrue(yield* declarationsEqual(baseline.tools, request.tools), "forced tools changed")
+      }), { discard: true })
     }))
 })

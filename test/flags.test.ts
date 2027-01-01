@@ -34,7 +34,9 @@ const record = Effect.fnUntraced(
       assert.strictEqual(flags.get("latitude-profile")?.type, "string")
       assert.isUndefined(flags.get("latitude-profile")?.default)
       const bound = session.extensionRunner.getFlagValues()
-      for (const [name, value] of args.unknownFlags) assert.strictEqual(bound.get(name), value)
+      yield* Effect.forEach(args.unknownFlags, ([name, value]) => Effect.sync(() => {
+        assert.strictEqual(bound.get(name), value)
+      }), { discard: true })
     }
     const request = yield* prompt("Count items.")
     const { sections } = request
@@ -55,30 +57,37 @@ const record = Effect.fnUntraced(
   Effect.scoped
 )
 
-const assertSame = (control: Recording, actual: Recording) => {
+const assertSame = Effect.fn("assertSame")(function*(control: Recording, actual: Recording) {
   assert.isTrue(Equal.equals(Record.toEntries(control.sections), Record.toEntries(actual.sections)), "sections changed")
   assert.isTrue(control.content === actual.content && control.user === actual.user, "opaque content or user changed")
   assert.isTrue(control.provider === actual.provider && control.model === actual.model, "model changed")
-  assert.isTrue(declarationsEqual(control.tools, actual.tools), "tool declarations changed")
-}
+  assert.isTrue(yield* declarationsEqual(control.tools, actual.tools), "tool declarations changed")
+})
 
 layer(NodeServices.layer)("Latitude CLI flags", (it) => {
-  for (const mode of modes) {
-    it.effect(`${mode}: off and off over invalid match Pi with Freehand and the same peer`, () =>
+  it.effect.each(modes)(
+    "%s: off and off over invalid match Pi with Freehand and the same peer",
+    (mode) =>
       Effect.gen(function*() {
         const stock = yield* record(mode)
-        assertSame(stock, yield* record(mode, ["--latitude-off"]))
-        assertSame(stock, yield* record(mode, ["--latitude-off", "--latitude-profile=other"]))
-      }))
+        yield* assertSame(stock, yield* record(mode, ["--latitude-off"]))
+        yield* assertSame(stock, yield* record(mode, ["--latitude-off", "--latitude-profile=other"]))
+      })
+  )
 
-    it.effect(`${mode}: invalid or empty profile reports exactly once at startup and leaves Pi usable`, () =>
+  it.effect.each(modes)(
+    "%s: invalid or empty profile reports exactly once at startup and leaves Pi usable",
+    (mode) =>
       Effect.gen(function*() {
         const stock = yield* record(mode)
-        assertSame(stock, yield* record(mode, ["--latitude-profile", "other"], true))
-        assertSame(stock, yield* record(mode, ["--latitude-profile="], true))
-      }))
+        yield* assertSame(stock, yield* record(mode, ["--latitude-profile", "other"], true))
+        yield* assertSame(stock, yield* record(mode, ["--latitude-profile="], true))
+      })
+  )
 
-    it.effect(`${mode}: default adds only policy; explicit latitude selects the reference base`, () =>
+  it.effect.each(modes)(
+    "%s: default adds only policy; explicit latitude selects the reference base",
+    (mode) =>
       Effect.gen(function*() {
         const fs = yield* FileSystem.FileSystem
         const policy = yield* fs.readFileString("docs/reference/context-management.md")
@@ -87,11 +96,11 @@ layer(NodeServices.layer)("Latitude CLI flags", (it) => {
         const stock = yield* record(mode)
         const standard = yield* record(mode, ["--latitude-profile", "default"])
         assert.isTrue(standard.sections.latitude_policy === wrapped, "default missing active policy")
-        assertSame(stock, { ...standard, sections: Record.remove(standard.sections, "latitude_policy") })
+        yield* assertSame(stock, { ...standard, sections: Record.remove(standard.sections, "latitude_policy") })
         const explicit = yield* record(mode, ["--latitude-profile=latitude"])
         assert.isTrue(explicit.sections.preamble === reference, "explicit latitude preamble differs")
         assert.isTrue(explicit.sections.latitude_policy === wrapped, "latitude missing active policy")
-        assertSame(explicit, yield* record(mode, []))
-      }))
-  }
+        yield* assertSame(explicit, yield* record(mode, []))
+      })
+  )
 })

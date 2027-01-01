@@ -11,12 +11,12 @@ const makeGate = Effect.gen(function*() {
   const resumedInHome = yield* Deferred.make<boolean>()
   // Pi awaits this hook's Promise, not the fiber waiting on the SDK call.
   const runHook = Effect.runPromiseWith(yield* Effect.context())
-  const pause = () => runHook(Effect.gen(function*() {
+  const pause = Effect.gen(function*() {
     const home = getAgentDir()
     yield* Deferred.succeed(entered, undefined)
     yield* Deferred.await(release)
     yield* Deferred.succeed(resumedInHome, getAgentDir() === home)
-  }))
+  })
   const interrupt = Effect.fnUntraced(function*<A, E>(call: Effect.Effect<A, E>, agentDir: string) {
     const workerHome = getAgentDir()
     const caller = yield* Effect.forkChild(call)
@@ -30,7 +30,7 @@ const makeGate = Effect.gen(function*() {
     assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(caller)))
     assert.isTrue(getAgentDir() === workerHome)
   })
-  return { pause, interrupt }
+  return { pause: () => runHook(pause), interrupt }
 })
 
 layer(NodeServices.layer)("Pi recording provider", (it) => {
@@ -79,12 +79,12 @@ layer(NodeServices.layer)("Pi recording provider", (it) => {
       yield* fixture.reload
       const second = yield* fixture.prompt("Second synthetic request")
       assert.isTrue(second.user === "Second synthetic request")
-      assert.isTrue(declarationsEqual(first.tools, second.tools))
+      assert.isTrue(yield* declarationsEqual(first.tools, second.tools))
 
       fixture.session.setActiveToolsByName(["read"])
       const changed = yield* fixture.prompt("Third synthetic request")
       assert.deepStrictEqual(Arr.map(changed.tools, (tool) => tool.name), ["read"])
-      assert.isFalse(declarationsEqual(first.tools, changed.tools))
+      assert.isFalse(yield* declarationsEqual(first.tools, changed.tools))
       assert.isTrue(fixture.session.sessionFile === undefined)
     }))
 })

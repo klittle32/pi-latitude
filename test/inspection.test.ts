@@ -33,9 +33,11 @@ const inspect = Effect.fnUntraced(function*({ session, cwd, agentDir, inPiHome }
     const messages = MutableRef.getAndSet(notices, [])
     assert.strictEqual(messages.length, 1, "expected one notification")
     const text = Array.join(messages, "")
-    for (const privateValue of [marker, cwd, agentDir, session.sessionId, "transcript.json"]) {
-      assert.isFalse(String.includes(text, privateValue), "inspection exposed non-owned data")
-    }
+    const privateValues = [marker, cwd, agentDir, session.sessionId, "transcript.json"]
+    assert.isTrue(
+      Array.every(privateValues, (value) => !String.includes(text, value)),
+      "inspection exposed non-owned data"
+    )
     return text
   })
   const status = yield* run("/latitude")
@@ -44,15 +46,17 @@ const inspect = Effect.fnUntraced(function*({ session, cwd, agentDir, inPiHome }
   const policy = yield* run("/latitude policy")
   runner.setUIContext()
   assert.strictEqual(session.sessionManager.getEntryCount(), entries, "inspection wrote session entries")
-  for (const label of ["enabled", "requested", "effective", "source", "memory", "policy", "reason"]) {
+  const labels = ["enabled", "requested", "effective", "source", "memory", "policy", "reason"]
+  yield* Effect.forEach(labels, (label) => Effect.sync(() => {
     assert.isTrue(String.includes(String.toLowerCase(status), `${label}:`), `missing ${label} in status`)
-  }
+  }), { discard: true })
   return { status, prompt, policy }
 })
 
 layer(NodeServices.layer)("Latitude inspection", (it) => {
-  for (const scenario of ["absent", "active", "conflict", "custom", "default"]) {
-    it.effect(`reports only owned contributions before and after a run: ${scenario}`, () =>
+  it.effect.each(["absent", "active", "conflict", "custom", "default"])(
+    "reports only owned contributions before and after a run: %s",
+    (scenario) =>
       Effect.gen(function*() {
         const path = yield* Path.Path
         const fs = yield* FileSystem.FileSystem
@@ -100,8 +104,8 @@ layer(NodeServices.layer)("Latitude inspection", (it) => {
           assert.isTrue(/policy skipped: .+/.test(after.policy), "missing policy explanation")
           if (scenario === "conflict") assert.isTrue(/conflict/.test(after.policy), "policy conflict not explained")
         }
-      }))
-  }
+      })
+  )
 
   it.effect("reports a malformed SDK off flag without echoing it or changing the prompt", () =>
     Effect.gen(function*() {
@@ -125,16 +129,20 @@ layer(NodeServices.layer)("Latitude inspection", (it) => {
       assert.isTrue(request.sections.preamble === control.sections.preamble, "base prompt changed")
       assert.isTrue(request.sections.latitude_policy === undefined, "unexpected policy")
       const after = yield* inspect(fixture)
-      for (const result of [before, after]) {
+      yield* Effect.forEach([before, after], (result) => Effect.sync(() => {
         assert.isTrue(/Enabled: no\nRequested: Invalid\nEffective: unchanged\nSource: flag/.test(result.status))
-        for (const text of [result.status, result.prompt, result.policy]) {
-          assert.isTrue(String.includes(text, "invalid --latitude-off; use a boolean or omit the flag"))
-        }
-      }
+        assert.isTrue(
+          Array.every(
+            [result.status, result.prompt, result.policy],
+            (text) => String.includes(text, "invalid --latitude-off; use a boolean or omit the flag")
+          )
+        )
+      }), { discard: true })
     }))
 
-  for (const off of [true, false]) {
-    it.effect(`explains ${off ? "opt-out" : "invalid profile"} without echoing raw flags`, () =>
+  it.effect.each([{ off: true, reason: "opt-out" }, { off: false, reason: "invalid profile" }])(
+    "explains $reason without echoing raw flags",
+    ({ off }) =>
       Effect.gen(function*() {
         const args = parseArgs([...(off ? ["--latitude-off"] : []), "--latitude-profile", `${marker}invalid`])
         assert.lengthOf(args.diagnostics, 0)
@@ -148,13 +156,14 @@ layer(NodeServices.layer)("Latitude inspection", (it) => {
         const before = yield* inspect(fixture)
         yield* fixture.prompt(`${marker}user`)
         const after = yield* inspect(fixture)
-        for (const result of [before, after]) {
+        const reason = off ? "disabled by --latitude-off" : "invalid profile"
+        yield* Effect.forEach([before, after], (result) => Effect.sync(() => {
           assert.isTrue(/Enabled: no/.test(result.status), "expected disabled status")
-          const reason = off ? "disabled by --latitude-off" : "invalid profile"
-          for (const text of [result.status, result.prompt, result.policy]) {
-            assert.isTrue(String.includes(text, reason), "missing reason for disabled contributions")
-          }
-        }
-      }))
-  }
+          assert.isTrue(
+            Array.every([result.status, result.prompt, result.policy], (text) => String.includes(text, reason)),
+            "missing reason for disabled contributions"
+          )
+        }), { discard: true })
+      })
+  )
 })

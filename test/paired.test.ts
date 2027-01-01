@@ -18,8 +18,8 @@ const skillFile = "/fixture/skills/parts/SKILL.md"
 const meter = "The resource meter reports your context consumption, token usage, cost and elapsed time.\n\n"
 
 // Even a plausible current session path and meter prefix do not establish capability.
-const sparse = (id: string) => `Automatic context compaction is disabled. You own your context window.
-Your live conversation transcript is mirrored at: /fixture/pi-freehand-memory-${id}/transcript.json
+const sparse = `Automatic context compaction is disabled. You own your context window.
+Your live conversation transcript is mirrored at: /fixture/pi-freehand-memory-<session>/transcript.json
 - A \`[freehand]\` resource meter is appended to tool outputs only when enabled; currently disabled.`
 
 type Arm = "manual" | "Latitude first" | "Freehand first" | "absent" | "unknown" | "stale"
@@ -87,7 +87,7 @@ const openArm = Effect.fnUntraced(function*(arm: Arm, options: {
       pi.on("before_agent_start", ({ systemPromptOptions: { sections } }, ctx) => {
         sections.parts = peer
         const id = ctx.sessionManager.getSessionId()
-        if (arm === "unknown") sections.freehand = sparse(id)
+        if (arm === "unknown") sections.freehand = String.replace(sparse, "<session>", id)
         if (arm === "stale" && sections.freehand !== undefined) {
           sections.freehand = String.replace(sections.freehand, id, "previous-session")
         }
@@ -123,7 +123,9 @@ const openArm = Effect.fnUntraced(function*(arm: Arm, options: {
     )
     if (active) assert.isTrue(String.includes(sections.freehand ?? "", transcript), "missing current peer path")
     else if (arm === "unknown") {
-      assert.isTrue(sections.freehand === `<freehand>\n${sparse(session.sessionId)}\n</freehand>`)
+      assert.isTrue(
+        sections.freehand === `<freehand>\n${String.replace(sparse, "<session>", session.sessionId)}\n</freehand>`
+      )
     } else if (arm === "stale") {
       assert.isTrue(
         String.includes(sections.freehand ?? "", String.replace(transcript, session.sessionId, "previous-session"))
@@ -133,7 +135,7 @@ const openArm = Effect.fnUntraced(function*(arm: Arm, options: {
     const durable = getCurrentSystemMessage(session.sessionManager.buildSessionContext().messages)
     assert.isTrue(durable?.sections?.preamble === (manual ? reference : safe), "durable preamble mismatch")
     assert.isTrue(durable?.sections?.latitude_policy === undefined, "request policy leaked into history")
-    assert.isTrue(declarationsEqual(request.tools, durable?.toolsAdded ?? []))
+    assert.isTrue(yield* declarationsEqual(request.tools, durable?.toolsAdded ?? []))
     assert.deepStrictEqual(Array.map(request.tools, (tool) => tool.name), tools ?? ["read", "grep"])
     assert.isTrue(session.sessionFile === undefined)
     assert.isTrue(
@@ -172,8 +174,9 @@ layer(NodeServices.layer)("Latitude and real Freehand", (it) => {
             message
       )
       // Exercise the real request hook twice without another before_agent_start.
-      const replay = (messages: typeof history) =>
-        inPiHome("context", () => session.extensionRunner.emitContext(messages))
+      const replay = Effect.fnUntraced(function*(messages: typeof history) {
+        return yield* inPiHome("context", () => session.extensionRunner.emitContext(messages))
+      })
       const changed = getCurrentSystemMessage(yield* replay(override))
       assert.isTrue(changed?.sections?.preamble === "Temporary peer base")
       assert.isUndefined(changed?.sections?.latitude_policy)
@@ -185,8 +188,9 @@ layer(NodeServices.layer)("Latitude and real Freehand", (it) => {
       )
     }))
 
-  for (const order of ["Latitude first", "Freehand first"] as const) {
-    it.effect(`${order}: matches manual first, repeat and resume; no stale claims after disable`, () =>
+  it.effect.each(["Latitude first", "Freehand first"] as const)(
+    "%s: matches manual first, repeat and resume; no stale claims after disable",
+    (order) =>
       Effect.gen(function*() {
         const manual = yield* openArm("manual")
         const companion = yield* openArm(order)
@@ -195,7 +199,7 @@ layer(NodeServices.layer)("Latitude and real Freehand", (it) => {
             const baseline = yield* left.turn(user, true, tools)
             const actual = yield* right.turn(user, true, tools)
             assert.isTrue(Equal.equals(baseline.shared, actual.shared), "shared provider sections changed")
-            assert.isTrue(declarationsEqual(baseline.tools, actual.tools), "tool declarations changed")
+            assert.isTrue(yield* declarationsEqual(baseline.tools, actual.tools), "tool declarations changed")
           }
         )
         yield* compare(manual, companion, "First synthetic order.")
@@ -213,24 +217,26 @@ layer(NodeServices.layer)("Latitude and real Freehand", (it) => {
         yield* compare(control, resumed, "Resume synthetic order.")
         const off = yield* openArm(order, { resume, off: true })
         yield* off.turn("Disabled resume.", false)
-      }))
-  }
+      })
+  )
 
-  it.effect("preserves existing and conflicting project policies without injecting another", () =>
-    Effect.gen(function*() {
-      for (const existing of ["duplicate", "conflict"] as const) {
+  it.effect.each(["duplicate", "conflict"] as const)(
+    "preserves %s project policy without injecting another",
+    (existing) =>
+      Effect.gen(function*() {
         const fixture = yield* openArm("Latitude first", { existing })
         yield* fixture.turn("Preserve project policy.", true)
-      }
-    }))
+      })
+  )
 
-  for (const state of ["absent", "unknown", "stale"] as const) {
-    it.effect(`${state} Freehand signal: no meter claim or policy`, () =>
+  it.effect.each(["absent", "unknown", "stale"] as const)(
+    "%s Freehand signal: no meter claim or policy",
+    (state) =>
       Effect.gen(function*() {
         const fixture = yield* openArm(state)
         yield* fixture.turn("No confirmed meter.", false)
-      }))
-  }
+      })
+  )
 
   it.effect("Freehand appends its meter to a synthetic read result only while enabled", () =>
     Effect.gen(function*() {

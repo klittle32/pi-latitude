@@ -27,10 +27,14 @@ layer(NodeServices.layer)("Latitude package", (it) => {
     Effect.gen(function*() {
       const fs = yield* FileSystem.FileSystem
       const pkg = yield* Schema.decodeEffect(Package)(yield* fs.readFileString("package.json"))
-      for (const file of [".repos/effect/packages/effect/package.json", "node_modules/effect/package.json"]) {
-        const { version } = yield* Schema.decodeEffect(Version)(yield* fs.readFileString(file))
-        assert.strictEqual(version, pkg.dependencies.effect)
-      }
+      yield* Effect.forEach(
+        [".repos/effect/packages/effect/package.json", "node_modules/effect/package.json"],
+        Effect.fnUntraced(function*(file) {
+          const { version } = yield* Schema.decodeEffect(Version)(yield* fs.readFileString(file))
+          assert.strictEqual(version, pkg.dependencies.effect)
+        }),
+        { discard: true }
+      )
       assert.isTrue(yield* fs.exists(".repos/effect/LLMS.md"))
     }))
 })
