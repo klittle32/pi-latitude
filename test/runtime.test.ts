@@ -1,3 +1,4 @@
+import { fauxAssistantMessage, fauxProvider, getCurrentSystemMessage } from "@earendil-works/pi-ai"
 import {
   type AgentSession,
   AgentSessionRuntime,
@@ -8,7 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent"
 import { NodePath, NodeServices } from "@effect/platform-node"
 import { assert, layer } from "@effect/vitest"
-import { Array, Context, Effect, Equal, FileSystem, Layer, MutableRef, Number, Ref, String } from "effect"
+import { Array, Context, Effect, Equal, FileSystem, Layer, MutableRef, Number, Path, Ref, String } from "effect"
 import latitude, { makeLatitude } from "../src/index.ts"
 import { Assets, makeLifetime, StartupError } from "../src/runtime.ts"
 import { declarationsEqual, openRecording } from "./recording.ts"
@@ -23,6 +24,21 @@ const replacement = (services: AgentSessionServices, session: AgentSession): Cre
     const next = yield* Effect.promise(() => createAgentSessionFromServices({ ...target, services, model }))
     return { ...next, services, diagnostics: [] }
   }))
+}
+
+type Fixture = Effect.Success<ReturnType<typeof openRecording>>
+
+const takeRuntime = ({ session, cwd, agentDir, inPiHome, transferSession }: Fixture) => {
+  const { settingsManager, modelRuntime, resourceLoader } = session
+  const services = { cwd, agentDir, settingsManager, modelRuntime, resourceLoader, diagnostics: [] }
+  return Effect.acquireRelease(
+    Effect.sync(() => {
+      const host = new AgentSessionRuntime(session, services, replacement(services, session))
+      transferSession()
+      return host
+    }),
+    (host) => Effect.orDie(inPiHome("quit", () => host.dispose()))
+  )
 }
 
 const assertOneHandler = (session: AgentSession) => {
@@ -59,9 +75,8 @@ layer(NodeServices.layer)("Latitude lifecycle", (it) => {
         () => Ref.update(events, Array.append("stop"))
       ))
       const assets = Layer.merge(track, Layer.succeed(Assets)({ prompt: "test", policy: "test" }))
-      const { session, cwd, agentDir, reload, inPiHome, transferSession } = yield* openRecording({
-        extensionFactories: [makeLatitude(assets)]
-      })
+      const fixture = yield* openRecording({ extensionFactories: [makeLatitude(assets)] })
+      const { session, cwd, agentDir, reload, inPiHome } = fixture
       assert.deepStrictEqual(yield* Ref.get(events), ["start"])
       yield* inPiHome("rebind", () => session.bindExtensions({ mode: "print" }))
       yield* reload
@@ -69,18 +84,9 @@ layer(NodeServices.layer)("Latitude lifecycle", (it) => {
       const reloaded = ["start", "stop", "start", "stop", "start"]
       assert.deepStrictEqual(yield* Ref.get(events), reloaded)
 
-      const { settingsManager, modelRuntime, resourceLoader } = session
-      const services = { cwd, agentDir, settingsManager, modelRuntime, resourceLoader, diagnostics: [] }
-      const target = yield* fs.makeTempFileScoped({ suffix: ".jsonl" })
+      const target = yield* fs.makeTempFileScoped({ directory: agentDir, suffix: ".jsonl" })
       yield* Effect.scoped(Effect.gen(function*() {
-        const runtime = yield* Effect.acquireRelease(
-          Effect.sync(() => {
-            const host = new AgentSessionRuntime(session, services, replacement(services, session))
-            transferSession()
-            return host
-          }),
-          (host) => Effect.orDie(inPiHome("quit", () => host.dispose()))
-        )
+        const runtime = yield* takeRuntime(fixture)
         runtime.setRebindSession((next) => next.bindExtensions({ mode: "print" }))
         const result = yield* inPiHome("switch", () => runtime.switchSession(target, { cwdOverride: cwd }))
         assert.isFalse(result.cancelled)
@@ -89,6 +95,69 @@ layer(NodeServices.layer)("Latitude lifecycle", (it) => {
         assert.deepStrictEqual(yield* Ref.get(events), [...reloaded, "stop", "start"])
       }))
       assert.deepStrictEqual(yield* Ref.get(events), [...reloaded, "stop", "start", "stop"])
+    }))
+
+  it.effect("resets confirmed Freehand status and provider guidance on a real switch to disabled", () =>
+    Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      const path = yield* Path.Path
+      const reference = yield* fs.readFileString("docs/reference/latitude.md")
+      const safe = String.replace(reference, /^The resource meter reports [^\n]+\n\n/m, "")
+      assert.isTrue(safe !== reference)
+      const fixture = yield* openRecording({
+        additionalExtensionPaths: [
+          path.resolve("src/index.ts"),
+          path.resolve("node_modules/pi-freehand-memory/src/index.ts")
+        ]
+      })
+      const { agentDir, cwd, inPiHome } = fixture
+      const before = yield* fixture.prompt("Before switch")
+      assert.isTrue(
+        before.sections.preamble === reference && before.sections.freehand !== undefined &&
+          before.sections.latitude_policy !== undefined
+      )
+
+      const target = yield* fs.makeTempFileScoped({ directory: agentDir, suffix: ".jsonl" })
+      const runtime = yield* takeRuntime(fixture)
+      const failed = MutableRef.make(false)
+      runtime.setRebindSession((next) => {
+        next.extensionRunner.setFlagValue("freehand-off", true)
+        return next.bindExtensions({ mode: "print", onError: () => MutableRef.set(failed, true) })
+      })
+      const result = yield* inPiHome("switch", () => runtime.switchSession(target, { cwdOverride: cwd }))
+      const next = runtime.session
+      assert.isTrue(!result.cancelled && next !== fixture.session && next.sessionFile === target)
+      const runner = next.extensionRunner
+      assert.isTrue(runner.getFlags().has("freehand-off") && runner.getCommand("latitude") !== undefined)
+      const pending = MutableRef.make(false)
+      runner.setUIContext({
+        ...runner.getUIContext(),
+        notify: (text) => MutableRef.set(pending, String.includes(text, "Memory: pending\nPolicy: pending"))
+      }, "tui")
+      yield* inPiHome("replacement status", () => next.prompt("/latitude status"))
+      runner.setUIContext()
+      assert.isTrue(MutableRef.get(pending), "previous session status survived replacement")
+
+      // The recorder's prompt is bound to the retired session. Queue a fresh faux reply
+      // on the same offline runtime and keep only the replacement request verdict.
+      const faux = fauxProvider({ api: "faux" })
+      const clean = MutableRef.make(false)
+      faux.setResponses([({ messages }) => {
+        const sections = getCurrentSystemMessage(messages)?.sections
+        MutableRef.set(
+          clean,
+          sections?.preamble === safe && sections.freehand === undefined &&
+            sections.latitude_policy === undefined
+        )
+        return fauxAssistantMessage("recorded")
+      }])
+      assert.isTrue(next.model?.provider === faux.provider.id && next.model.id === faux.getModel().id)
+      yield* inPiHome("replacement prompt", () => {
+        next.modelRuntime.registerNativeProvider(faux.provider)
+        return next.prompt("After switch")
+      })
+      assert.isFalse(MutableRef.get(failed))
+      assert.isTrue(faux.state.callCount === 1 && MutableRef.get(clean), "stale guidance in replacement request")
     }))
 
   it.effect("cleans up failed starts and allows retry and repeated shutdown", () =>
