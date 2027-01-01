@@ -1,52 +1,24 @@
-import { Array as Arr, Option, pipe, String as Str } from "effect"
+import {
+  Array as Arr,
+  Data,
+  Effect,
+  HashMap,
+  HashSet,
+  Match,
+  MutableList,
+  Option,
+  Schema,
+  String as Str,
+  Tuple
+} from "effect"
+import { type Node, type ParamPattern, parseSync, Visitor } from "oxc-parser"
 
-export interface BannedEffectProblem {
-  readonly line: number
-  readonly message: string
-}
+const BannedEffectProblem = Schema.Struct({ line: Schema.Int, message: Schema.String })
+export type BannedEffectProblem = typeof BannedEffectProblem.Type
 
 type Parts = ReadonlyArray<string>
 
-type Denotation =
-  | { readonly _tag: "Path"; readonly parts: Parts }
-  | { readonly _tag: "Module"; readonly name: string }
-  | { readonly _tag: "RequireFactory" }
-  | { readonly _tag: "Requirer" }
-
-interface Value {
-  readonly denoted?: Denotation
-  readonly tryLine?: number
-  readonly line?: number
-}
-
-interface Token {
-  readonly kind: "id" | "str" | "num" | "op" | "eof"
-  readonly text: string
-  readonly line: number
-}
-
-interface FunctionInfo {
-  tryLine?: number
-}
-
-class Scope {
-  readonly bindings = new Map<string, Denotation>()
-  readonly functions = new Map<string, FunctionInfo>()
-  readonly parent: Scope | undefined
-  constructor(parent?: Scope) {
-    this.parent = parent
-  }
-
-  lookup(name: string): Denotation | undefined {
-    return this.bindings.get(name) ?? this.parent?.lookup(name)
-  }
-
-  lookupFunction(name: string): FunctionInfo | undefined {
-    return this.functions.get(name) ?? this.parent?.lookupFunction(name)
-  }
-}
-
-const GLOBALS = new Set([
+const GLOBALS = HashSet.fromIterable([
   "JSON",
   "console",
   "Math",
@@ -58,10 +30,12 @@ const GLOBALS = new Set([
   "setTimeout",
   "setInterval",
   "globalThis",
-  "Effect"
+  "Effect",
+  "require",
+  "module"
 ])
 
-const NATIVE_ERRORS = new Set([
+const NATIVE_ERRORS = HashSet.fromIterable([
   "Error",
   "TypeError",
   "RangeError",
@@ -72,776 +46,431 @@ const NATIVE_ERRORS = new Set([
   "AggregateError"
 ])
 
-const BANNED_NODE = new Set(["fs", "path", "child_process", "crypto", "http", "https", "timers"])
+const BANNED_NODE = HashSet.fromIterable(["fs", "path", "child_process", "crypto", "http", "https", "timers"])
 
-const REGEX_KEYWORDS = new Set([
-  "return",
-  "throw",
-  "case",
-  "void",
-  "typeof",
-  "delete",
-  "await",
-  "yield",
-  "else",
-  "do",
-  "in",
-  "of",
-  "instanceof"
-])
+type Location = { readonly start: number }
+type Syntax = Data.TaggedEnum<{
+  Async: Location
+  Await: Location
+  Try: Location
+  GeneratorTry: Location
+  Extends: Location & { readonly name: string }
+  Module: Location & { readonly specifier: string }
+  Construct: Location & { readonly name: string }
+  Access: Location & { readonly parts: Parts }
+  Call: Location & { readonly parts: Parts }
+}>
+const Syntax = Data.taggedEnum<Syntax>()
 
-const nodeModule = (specifier: string): string | undefined => {
-  const bare = Str.startsWith(specifier, "node:") ? Str.slice(specifier, "node:".length) : specifier
-  const top = Str.split(bare, "/")[0] ?? ""
-  return BANNED_NODE.has(top) ? top : undefined
+const checkSyntax = Effect.fnUntraced(
+  function*(source: string, syntax: Syntax): Effect.fn.Return<Option.Option<BannedEffectProblem>> {
+    const message = Match.valueTags(syntax, {
+      Async: () => Option.some("async function is banned. Use Effect.gen or Effect.fn."),
+      Await: () => Option.some("await is banned. Use Effect.gen or Effect.fn."),
+      Try: () => Option.some("try/catch is banned. Use Effect.try or Effect.catch."),
+      GeneratorTry: () =>
+        Option.some("try/catch inside an Effect generator is banned. Use Effect.try or Effect.catch."),
+      Extends: ({ name }) =>
+        HashSet.has(NATIVE_ERRORS, name)
+          ? Option.some(`extends ${name} is banned. Use Schema.TaggedError.`)
+          : Option.none(),
+      Module: ({ specifier }) => {
+        const bare = Str.replace(specifier, /^node:/, "")
+        const name = Arr.headNonEmpty(Str.split(bare, "/"))
+        return HashSet.has(BANNED_NODE, name)
+          ? Option.some(`node:${name} is banned. Use the Effect module instead.`)
+          : Option.none()
+      },
+      Construct: ({ name }) =>
+        Match.value(name).pipe(
+          Match.when("Promise", () => "new Promise is banned. Use Effect.promise or Effect.tryPromise."),
+          Match.when("Date", () => "new Date is banned. Use DateTime."),
+          Match.option
+        ),
+      Access: ({ parts }) =>
+        parts[0] === "process" && parts[1] === "env"
+          ? Option.some("process.env is banned. Use Config or the Host service.")
+          : Option.none(),
+      Call: ({ parts }) => {
+        const called = Arr.join(parts, ".")
+        if (parts[0] === "console") return Option.some("console is banned. Use Effect.log.")
+        if (parts[0] === "Promise") {
+          return Option.some(`${called} is banned. Use Effect constructors and concurrency combinators.`)
+        }
+        return Match.value(called).pipe(
+          Match.whenOr("JSON.parse", "JSON.stringify", () => `${called} is banned. Use Schema.fromJsonString.`),
+          Match.when("Math.random", () => "Math.random is banned. Use Random."),
+          Match.when("Date.now", () => "Date.now is banned. Use Clock or DateTime."),
+          Match.whenOr("setTimeout", "setInterval", () => `${called} is banned. Use Effect.sleep or Schedule.`),
+          Match.when("crypto.randomUUID", () => "crypto.randomUUID is banned. Use SecureRandom."),
+          Match.when("fetch", () => "fetch is banned. Use HttpClient."),
+          Match.option
+        )
+      }
+    })
+    return Option.map(message, (text) => ({
+      line: Arr.length(Str.split(Str.slice(source, 0, syntax.start), /\r\n?|\n|\u2028|\u2029/)),
+      message: text
+    }))
+  }
+)
+
+interface Frame {
+  readonly id: number
+  readonly fn: boolean
+}
+type Scopes = ReadonlyArray<Frame>
+interface Visit {
+  readonly node: Node
+  readonly scopes: Scopes
 }
 
-const keyOf = (parts: Parts) => Arr.join(parts, ".")
+// Oxc invokes synchronous enter/exit callbacks. Retain only nodes relevant to
+// the checks, with their lexical ancestry; no state survives this traversal.
+const visit = Effect.fn("Latitude.visitEffectSyntax")((source: string, relative?: string) =>
+  Effect.sync(() => {
+    const parsed = parseSync(relative ?? "source.ts", source, { preserveParens: false })
+    const { program, errors } = relative === undefined && Arr.isArrayNonEmpty(parsed.errors)
+      ? parseSync("source.tsx", source, { preserveParens: false }) :
+      parsed
+    if (Arr.isArrayNonEmpty(errors)) return Option.none()
+    const visits = MutableList.make<Visit>()
+    const stack = MutableList.make<Frame>()
+    MutableList.prepend(stack, { id: -1, fn: true })
+    const note = (node: Node) => MutableList.append(visits, { node, scopes: MutableList.toArray(stack) })
+    const enter = (node: Node) => {
+      MutableList.prepend(stack, { id: node.start, fn: "params" in node })
+      note(node)
+    }
+    const leave = () => MutableList.take(stack)
+    new Visitor({
+      FunctionDeclaration: enter,
+      "FunctionDeclaration:exit": leave,
+      FunctionExpression: enter,
+      "FunctionExpression:exit": leave,
+      ArrowFunctionExpression: enter,
+      "ArrowFunctionExpression:exit": leave,
+      ClassDeclaration: enter,
+      "ClassDeclaration:exit": leave,
+      ClassExpression: enter,
+      "ClassExpression:exit": leave,
+      BlockStatement: enter,
+      "BlockStatement:exit": leave,
+      CatchClause: enter,
+      "CatchClause:exit": leave,
+      StaticBlock: enter,
+      "StaticBlock:exit": leave,
+      SwitchStatement: enter,
+      "SwitchStatement:exit": leave,
+      ForStatement: enter,
+      "ForStatement:exit": leave,
+      ForOfStatement: enter,
+      "ForOfStatement:exit": leave,
+      ForInStatement: enter,
+      "ForInStatement:exit": leave,
+      TSModuleBlock: enter,
+      "TSModuleBlock:exit": leave,
+      VariableDeclaration: note,
+      TSDeclareFunction: note,
+      TSEnumDeclaration: note,
+      TryStatement: note,
+      AwaitExpression: note,
+      ImportDeclaration: note,
+      ExportAllDeclaration: note,
+      ExportNamedDeclaration: note,
+      ImportExpression: note,
+      TSImportEqualsDeclaration: note,
+      MemberExpression: note,
+      CallExpression: note,
+      NewExpression: note
+    }).visit(program)
+    return Option.some(MutableList.toArray(visits))
+  })
+)
 
-const normalize = (parts: Parts): Parts =>
-  parts[0] === "globalThis" && parts.length > 1 ? normalize(parts.slice(1)) : parts
-
-const isEnv = (denoted: Denotation | undefined) =>
-  denoted?._tag === "Path" && denoted.parts[0] === "process" && denoted.parts[1] === "env"
-
-const empty: Value = {}
-
-const tokenize = (source: string): Array<Token> => {
-  const tokens: Array<Token> = []
-  let index = 0
-  let line = 1
-  let canRegex = true
-  const push = (kind: Token["kind"], text: string, tokenLine: number) => {
-    tokens.push({ kind, text, line: tokenLine })
-  }
-  while (index < source.length) {
-    const char = source[index] ?? ""
-    const next = source[index + 1]
-    if (char === "\n") {
-      line++
-      canRegex = true
-      index++
-      continue
-    }
-    if (char === " " || char === "\t" || char === "\r") {
-      index++
-      continue
-    }
-    if (char === "/" && next === "/") {
-      while (index < source.length && source[index] !== "\n") index++
-      canRegex = true
-      continue
-    }
-    if (char === "/" && next === "*") {
-      index += 2
-      while (index < source.length && !(source[index] === "*" && source[index + 1] === "/")) {
-        if (source[index] === "\n") line++
-        index++
-      }
-      index = Math.min(source.length, index + 2)
-      canRegex = true
-      continue
-    }
-    if (canRegex && char === "/" && next !== "/" && next !== "*") {
-      const start = line
-      index++
-      let text = ""
-      while (index < source.length && source[index] !== "\n") {
-        if (source[index] === "\\") {
-          text += source[index++] ?? ""
-          text += source[index++] ?? ""
-          continue
-        }
-        if (source[index] === "[") {
-          while (index < source.length && source[index] !== "]" && source[index] !== "\n") {
-            text += source[index++]
-            if (source[index - 1] === "\\") text += source[index++] ?? ""
-          }
-          continue
-        }
-        if (source[index] === "/") {
-          index++
-          break
-        }
-        text += source[index++]
-      }
-      while (index < source.length && /[a-z]/i.test(source[index] ?? "")) index++
-      push("op", `/${text}/`, start)
-      canRegex = false
-      continue
-    }
-    if (char === "\"" || char === "'") {
-      const quote = char
-      const start = line
-      index++
-      let text = ""
-      while (index < source.length && source[index] !== quote && source[index] !== "\n") {
-        if (source[index] === "\\") {
-          index++
-          text += source[index++] ?? ""
-          continue
-        }
-        text += source[index++]
-      }
-      if (source[index] === quote) index++
-      push("str", text, start)
-      canRegex = false
-      continue
-    }
-    if (char === "`") {
-      const start = line
-      index++
-      let text = ""
-      while (index < source.length && source[index] !== "`") {
-        if (source[index] === "\\") {
-          index++
-          text += source[index++] ?? ""
-          continue
-        }
-        if (source[index] === "$" && source[index + 1] === "{") break
-        if (source[index] === "\n") line++
-        text += source[index++]
-      }
-      if (source[index] === "`") index++
-      push("str", text, start)
-      canRegex = false
-      continue
-    }
-    if (/[A-Za-z_$]/.test(char)) {
-      const start = line
-      let text = ""
-      while (index < source.length && /[A-Za-z0-9_$]/.test(source[index] ?? "")) text += source[index++]
-      push("id", text, start)
-      canRegex = REGEX_KEYWORDS.has(text)
-      continue
-    }
-    if (/[0-9]/.test(char)) {
-      const start = line
-      let text = ""
-      while (index < source.length && /[0-9A-Za-z_.]/.test(source[index] ?? "")) text += source[index++]
-      push("num", text, start)
-      canRegex = false
-      continue
-    }
-    const start = line
-    const two = char + (next ?? "")
-    const three = two + (source[index + 2] ?? "")
-    const op = pipe(
-      ["===", "!==", "...", "=>", "??", "?.", "&&", "||", "==", "!=", "<=", ">=", "++", "--", "**"],
-      Arr.findFirst((item) => Str.startsWith(three, item)),
-      Option.getOrUndefined
-    ) ?? char
-    push("op", op, start)
-    index += op.length
-    canRegex = Str.includes("([{:;,=!?+-~*%&|^<>", char)
-  }
-  tokens.push({ kind: "eof", text: "", line })
-  return tokens
+type Origin = Data.TaggedEnum<{
+  Path: { readonly name: string }
+  Text: { readonly text: string }
+  Generator: { readonly id: number }
+  Local: {}
+}>
+const Origin = Data.taggedEnum<Origin>()
+const local = Origin.Local()
+interface Field {
+  readonly key: Node
+  readonly computed: boolean
+}
+interface Binding {
+  readonly id: Node & { readonly name: string }
+  readonly scopes: Scopes
+  readonly target: Origin | Node
+  readonly fields: ReadonlyArray<Field>
 }
 
-export const bannedEffectProblems = (sourceText: string): ReadonlyArray<BannedEffectProblem> => {
-  const tokens = tokenize(sourceText)
-  const problems: Array<BannedEffectProblem> = []
-  const seen = new Set<string>()
-  let cursor = 0
-
-  const eof: Token = { kind: "eof", text: "", line: tokens[tokens.length - 1]?.line ?? 1 }
-  const peek = () => tokens[cursor] ?? eof
-  const at = (text: string) => peek().text === text && peek().kind !== "eof"
-  const eat = (text?: string) => {
-    const token = peek()
-    if (text === undefined || token.text === text) cursor++
-    return token
+const bind = Effect.fnUntraced(function*(
+  pattern: ParamPattern,
+  scopes: Scopes,
+  target: Origin | Node = local,
+  fields: ReadonlyArray<Field> = []
+): Effect.fn.Return<ReadonlyArray<Binding>> {
+  switch (pattern.type) {
+    case "Identifier":
+      return [{ id: pattern, scopes, target, fields }]
+    case "TSParameterProperty":
+      return yield* bind(pattern.parameter, scopes)
+    case "RestElement":
+      return yield* bind(pattern.argument, scopes)
+    case "AssignmentPattern":
+      return yield* bind(pattern.left, scopes, target, fields)
+    case "ArrayPattern":
+      return Arr.flatten(
+        yield* Effect.forEach(pattern.elements, (item) => item === null ? Effect.succeed([]) : bind(item, scopes))
+      )
+    default:
+      return Arr.flatten(
+        yield* Effect.forEach(
+          pattern.properties,
+          (item) =>
+            item.type === "RestElement"
+              ? bind(item, scopes)
+              : bind(item.value, scopes, target, Arr.append(fields, item))
+        )
+      )
   }
+})
 
-  const report = (line: number, message: string) => {
-    const key = `${line}:${message}`
-    if (seen.has(key)) return
-    seen.add(key)
-    problems.push({ line, message })
-  }
+const imported = Effect.fnUntraced(function*(specifier: string, field: string): Effect.fn.Return<Origin> {
+  const module = Str.replace(specifier, /^node:/, "")
+  if (module === "effect" && (field === "Effect" || field === "*")) return Origin.Path({ name: "Effect" })
+  if (module !== "module" && module !== "process" && module !== "effect/Effect") return local
+  const name = module === "effect/Effect" ? "Effect" : module
+  return Origin.Path({ name: field === "*" || field === "default" ? name : `${name}.${field}` })
+})
 
-  const reportModule = (line: number, specifier: string) => {
-    const name = nodeModule(specifier)
-    if (name === undefined) return
-    report(line, `node:${name} is banned. Use the Effect module instead.`)
-  }
-
-  const note = (value: Value, line: number) => {
-    if (!isEnv(value.denoted)) return
-    report(line, "process.env is banned. Use Config or the Host service.")
-  }
-
-  const extend = (value: Value, name: string): Value => {
-    if (value.denoted?._tag === "Path") {
-      return { denoted: { _tag: "Path", parts: normalize([...value.denoted.parts, name]) } }
+// Index all declarations before checking references. Even a later declaration
+// shadows the global throughout its scope; type-only imports do not.
+const declarations = Effect.fnUntraced(function*({ node, scopes }: Visit): Effect.fn.Return<ReadonlyArray<Binding>> {
+  const outer = Arr.drop(scopes, 1)
+  switch (node.type) {
+    case "VariableDeclaration": {
+      const scope = node.kind === "var" ? Arr.dropWhile(scopes, (frame) => !frame.fn) : scopes
+      return Arr.flatten(yield* Effect.forEach(node.declarations, (part) => bind(part.id, scope, part.init ?? local)))
     }
-    if (value.denoted?._tag === "Module") return { denoted: value.denoted }
-    return empty
+    case "CatchClause":
+      return node.param !== null ? yield* bind(node.param, scopes) : []
+    case "FunctionDeclaration":
+    case "FunctionExpression":
+    case "ArrowFunctionExpression": {
+      const name = node.id !== null
+        ? yield* bind(node.id, node.type === "FunctionDeclaration" ? outer : scopes, node)
+        : []
+      const params = yield* Effect.forEach(node.params, (param) => bind(param, scopes))
+      return Arr.appendAll(name, Arr.flatten(params))
+    }
+    case "ClassDeclaration":
+    case "ClassExpression":
+      return node.id !== null ? yield* bind(node.id, node.type === "ClassDeclaration" ? outer : scopes) : []
+    case "TSDeclareFunction":
+      return node.id !== null ? yield* bind(node.id, scopes) : []
+    case "TSEnumDeclaration":
+      return yield* bind(node.id, scopes)
+    case "TSImportEqualsDeclaration":
+      return yield* bind(node.id, scopes, node.moduleReference)
+    case "ImportDeclaration": {
+      if (node.importKind === "type") return []
+      return Arr.flatten(
+        yield* Effect.forEach(
+          node.specifiers,
+          Effect.fnUntraced(function*(item) {
+            if (item.type === "ImportSpecifier" && item.importKind === "type") return []
+            const field = item.type !== "ImportSpecifier" ?
+              "*" :
+              item.imported.type === "Identifier"
+              ? item.imported.name
+              : item.imported.value
+            return yield* bind(item.local, scopes, yield* imported(node.source.value, field))
+          })
+        )
+      )
+    }
+    default:
+      return []
   }
+})
 
-  const skipType = () => {
-    let depth = 0
-    while (peek().kind !== "eof") {
-      const token = peek()
+interface Context {
+  readonly bindings: HashMap.HashMap<string, Binding>
+  readonly scopes: Scopes
+  readonly seen: HashSet.HashSet<number>
+}
+
+const member = Effect.fnUntraced(function*(base: Origin, field: Field, ctx: Context): Effect.fn.Return<Origin> {
+  if (base._tag !== "Path") return local
+  const key = !field.computed && field.key.type === "Identifier"
+    ? Origin.Text({ text: field.key.name })
+    : yield* resolve(field.key, ctx)
+  if (key._tag !== "Text") return local
+  return Origin.Path({ name: base.name === "globalThis" ? key.text : `${base.name}.${key.text}` })
+})
+
+// Follow aliases in their declaration scope (not the caller's), stopping at
+// local values, cycles and dynamic expressions we cannot prove static.
+const resolve = Effect.fnUntraced(function*(node: Node | Origin, ctx: Context): Effect.fn.Return<Origin> {
+  if ("_tag" in node) return node
+  switch (node.type) {
+    case "Identifier": {
+      const found = Arr.head(
+        Arr.getSomes(Arr.map(ctx.scopes, ({ id }) => HashMap.get(ctx.bindings, `${id}:${node.name}`)))
+      )
+      if (Option.isNone(found)) {
+        return HashSet.has(GLOBALS, node.name) || HashSet.has(NATIVE_ERRORS, node.name)
+          ? Origin.Path({ name: node.name })
+          : local
+      }
+      const binding = found.value
+      if (HashSet.has(ctx.seen, binding.id.start)) return local
+      const next = { ...ctx, scopes: binding.scopes, seen: HashSet.add(ctx.seen, binding.id.start) }
+      const base = yield* resolve(binding.target, next)
+      return yield* Effect.reduce(binding.fields, () => base, (origin, field) => member(origin, field, next))
+    }
+    case "Literal":
+      return typeof node.value === "string" ? Origin.Text({ text: node.value }) : local
+    case "TemplateLiteral": {
+      const text = node.quasis[0]?.value.cooked
+      return Arr.isArrayEmpty(node.expressions) && typeof text === "string" ? Origin.Text({ text }) : local
+    }
+    case "ChainExpression":
+    case "TSAsExpression":
+    case "TSSatisfiesExpression":
+    case "TSNonNullExpression":
+    case "TSInstantiationExpression":
+    case "TSTypeAssertion":
+      return yield* resolve(node.expression, ctx)
+    case "SequenceExpression":
+      return yield* resolve(Arr.last(node.expressions).pipe(Option.getOrElse(() => local)), ctx)
+    case "MemberExpression":
+      return yield* member(yield* resolve(node.object, ctx), { key: node.property, computed: node.computed }, ctx)
+    case "FunctionDeclaration":
+    case "FunctionExpression":
+      return node.generator ? Origin.Generator({ id: node.start }) : local
+    case "TSExternalModuleReference":
+      return yield* imported(node.expression.value, "*")
+    case "AwaitExpression":
+      return yield* resolve(node.argument, ctx)
+    case "ImportExpression": {
+      const specifier = yield* resolve(node.source, ctx)
+      return specifier._tag === "Text" ? yield* imported(specifier.text, "*") : local
+    }
+    case "CallExpression": {
+      const callee = yield* resolve(node.callee, ctx)
+      if (callee._tag !== "Path") return local
+      if (callee.name === "module.createRequire") return Origin.Path({ name: "require" })
+      if (callee.name === "Effect.fn" || callee.name === "Effect.fnUntraced") return callee
+      if (Str.endsWith(callee.name, ".bind")) return Origin.Path({ name: Str.slice(callee.name, 0, -5) })
+      if (callee.name === "require" || callee.name === "process.getBuiltinModule") {
+        const specifier = yield* resolve(node.arguments[0] ?? local, ctx)
+        if (specifier._tag === "Text") return yield* imported(specifier.text, "*")
+      }
+      return local
+    }
+    default:
+      return local
+  }
+})
+
+const syntaxFor = Effect.fnUntraced(function*(
+  node: Node,
+  ctx: Context,
+  tries: ReadonlyArray<Visit>
+): Effect.fn.Return<ReadonlyArray<Syntax>> {
+  const start = node.start
+  switch (node.type) {
+    case "FunctionDeclaration":
+    case "FunctionExpression":
+    case "ArrowFunctionExpression":
+      return node.async ? [Syntax.Async({ start })] : []
+    case "AwaitExpression":
+      return [Syntax.Await({ start })]
+    case "ForOfStatement":
+      return node.await ? [Syntax.Await({ start })] : []
+    case "VariableDeclaration":
+      return node.kind === "await using" ? [Syntax.Await({ start })] : []
+    case "TryStatement":
+      return [Syntax.Try({ start })]
+    case "ImportDeclaration":
+    case "ExportAllDeclaration":
+    case "ExportNamedDeclaration":
+      return node.source !== null ? [Syntax.Module({ start, specifier: node.source.value })] : []
+    case "TSImportEqualsDeclaration":
+      return node.moduleReference.type === "TSExternalModuleReference"
+        ? [Syntax.Module({ start, specifier: node.moduleReference.expression.value })] :
+        []
+    case "ImportExpression": {
+      const target = yield* resolve(node.source, ctx)
+      return target._tag === "Text" ? [Syntax.Module({ start, specifier: target.text })] : []
+    }
+    case "ClassDeclaration":
+    case "ClassExpression": {
+      const base = yield* resolve(node.superClass ?? local, ctx)
+      return base._tag === "Path" ? [Syntax.Extends({ start, name: base.name })] : []
+    }
+    case "Identifier":
+    case "MemberExpression": {
+      const value = yield* resolve(node, ctx)
+      return value._tag === "Path" ? [Syntax.Access({ start, parts: Str.split(value.name, ".") })] : []
+    }
+    case "CallExpression":
+    case "NewExpression": {
+      const callee = yield* resolve(node.callee, ctx)
+      if (callee._tag !== "Path") return []
+      if (node.type === "NewExpression") return [Syntax.Construct({ start, name: callee.name })]
+      const name = Str.replace(callee.name, /\.(?:call|apply|bind)$/, "")
+      if (name === "require" || name === "module.require" || name === "process.getBuiltinModule") {
+        const arg = yield* resolve(node.arguments[name === callee.name ? 0 : 1] ?? local, ctx)
+        return arg._tag === "Text" ? [Syntax.Module({ start, specifier: arg.text })] : []
+      }
       if (
-        (token.text === ")" || token.text === "," || token.text === "=" || token.text === "{" || token.text === "=>") &&
-        depth === 0
-      ) return
-      if (token.text === "(" || token.text === "<" || token.text === "{" || token.text === "[") depth++
-      else if (token.text === ")" || token.text === ">" || token.text === "}" || token.text === "]") {
-        depth = Math.max(0, depth - 1)
+        Arr.isReadonlyArrayNonEmpty(tries) &&
+        (name === "Effect.gen" || name === "Effect.fn" || name === "Effect.fnUntraced")
+      ) {
+        const args = yield* Effect.forEach(node.arguments, (arg) => resolve(arg, ctx))
+        return Arr.flatMap(tries, (attempt) => {
+          const owner = Arr.findFirst(attempt.scopes, (frame) => frame.fn)
+          return Option.isSome(owner) && Arr.some(args, (arg) => arg._tag === "Generator" && arg.id === owner.value.id)
+            ? [Syntax.GeneratorTry({ start: attempt.node.start })] :
+            []
+        })
       }
-      cursor++
+      return [Syntax.Call({ start, parts: Str.split(name, ".") })]
     }
+    default:
+      return []
   }
+})
 
-  const skipBalanced = (open: string, close: string) => {
-    if (!at(open)) return
-    let depth = 0
-    while (peek().kind !== "eof") {
-      const token = eat()
-      if (token.text === open) depth++
-      else if (token.text === close && --depth === 0) return
-    }
-  }
-
-  const parseExpression = (scope: Scope): Value => {
-    if (at("async")) {
-      report(peek().line, "async function is banned. Use Effect.gen or Effect.fn.")
-      eat("async")
-    }
-    if (peek().kind === "id" && at("await")) eat("await")
-    if (at("new")) {
-      const line = eat("new").line
-      const constructed = parsePostfix(scope, parsePrimary(scope), true)
-      if (at("(")) skipBalanced("(", ")")
-      if (constructed.denoted?._tag === "Path" && keyOf(constructed.denoted.parts) === "Promise") {
-        report(line, "new Promise is banned. Use Effect.promise or Effect.tryPromise.")
-      } else if (constructed.denoted?._tag === "Path" && keyOf(constructed.denoted.parts) === "Date") {
-        report(line, "new Date is banned. Use DateTime.")
-      }
-      return empty
-    }
-    let value = parsePostfix(scope, parsePrimary(scope))
-    while (isContinuation(peek().text)) {
-      if (at("as") || at("satisfies")) {
-        eat()
-        skipType()
-        continue
-      }
-      if (at("?")) {
-        eat("?")
-        parseExpression(scope)
-        if (at(":")) {
-          eat(":")
-          value = parseExpression(scope)
-        }
-        continue
-      }
-      const before = cursor
-      eat()
-      value = parseExpression(scope)
-      if (cursor === before) break
-    }
-    return value
-  }
-
-  const isContinuation = (text: string) =>
-    [
-      "+",
-      "-",
-      "*",
-      "/",
-      "%",
-      "==",
-      "===",
-      "!=",
-      "!==",
-      "<",
-      ">",
-      "<=",
-      ">=",
-      "&&",
-      "||",
-      "??",
-      "=",
-      "+=",
-      "as",
-      "satisfies",
-      "?"
-    ].includes(text)
-
-  const parsePrimary = (scope: Scope): Value => {
-    const token = peek()
-    if (token.kind === "id" && token.text === "import") {
-      eat()
-      return { denoted: { _tag: "Path", parts: ["import"] }, line: token.line }
-    }
-    if (token.kind === "id" && token.text === "function") return parseFunction(scope, true)
-    if (token.kind === "id" && token.text === "class") return parseClass(scope)
-    if (at("(")) {
-      eat("(")
-      if (at(")") || peek().kind === "id") {
-        const saved = cursor
-        const maybeArrow = lookAheadArrow()
-        cursor = saved
-        if (maybeArrow) return parseArrow(scope)
-      }
-      const value = parseExpression(scope)
-      if (at(")")) eat(")")
-      return value
-    }
-    if (at("{")) return parseObject(scope)
-    if (at("[")) {
-      skipBalanced("[", "]")
-      return empty
-    }
-    if (at("...")) {
-      eat("...")
-      const value = parseExpression(scope)
-      note(value, token.line)
-      return empty
-    }
-    if (token.kind === "id") {
-      eat()
-      const found = scope.lookup(token.text)
-      const tryLine = scope.lookupFunction(token.text)?.tryLine
-      if (found !== undefined) {
-        return tryLine === undefined
-          ? { denoted: found, line: token.line }
-          : { denoted: found, tryLine, line: token.line }
-      }
-      if (GLOBALS.has(token.text)) {
-        return { denoted: { _tag: "Path", parts: [token.text] }, line: token.line }
-      }
-      return tryLine === undefined
-        ? { line: token.line }
-        : { tryLine, line: token.line }
-    }
-    if (token.kind === "str" || token.kind === "num" || token.kind === "op") eat()
-    return empty
-  }
-
-  const lookAheadArrow = () => {
-    let depth = 0
-    let seenParen = false
-    for (let index = cursor; index < tokens.length; index++) {
-      const token = tokens[index] ?? eof
-      if (token.text === "(") {
-        depth++
-        seenParen = true
-      } else if (token.text === ")") depth--
-      else if (token.text === "=>" && depth === 0 && seenParen) return true
-      else if ((token.text === ";" || token.text === "{" || token.text === "=") && depth === 0) return false
-      if (depth < 0) return false
-    }
-    return false
-  }
-
-  const parseArrow = (scope: Scope): Value => {
-    parseParameters(scope)
-    if (at(":")) {
-      eat(":")
-      skipType()
-    }
-    if (at("=>")) eat("=>")
-    if (at("{")) {
-      parseBlock(new Scope(scope), false)
-      return empty
-    }
-    return parseExpression(scope)
-  }
-
-  const parsePostfix = (scope: Scope, receiver: Value, stopBeforeCall = false): Value => {
-    let value = receiver
-    while (peek().kind !== "eof") {
-      if (at("(") && !stopBeforeCall) {
-        const line = peek().line
-        eat("(")
-        const args: Array<Value> = []
-        while (!at(")") && peek().kind !== "eof") {
-          args.push(parseExpression(scope))
-          if (at(",")) eat(",")
-          else break
-        }
-        if (at(")")) eat(")")
-        reportCall(value, args, line)
-        const result = callResult(value, line)
-        const tryLine = pipe(
-          args,
-          Arr.findFirst((arg) => arg.tryLine !== undefined),
-          Option.getOrUndefined
-        )?.tryLine
-        value = tryLine === undefined ? result : { ...result, tryLine }
-        continue
-      }
-      if (at(".") || at("?.")) {
-        eat()
-        const name = peek().kind === "id" ? eat().text : ""
-        value = { ...extend(value, name), line: peek().line }
-        continue
-      }
-      if (at("[")) {
-        const line = peek().line
-        eat("[")
-        const name = peek().kind === "str" ? eat().text : ""
-        if (name === "") parseExpression(scope)
-        if (at("]")) eat("]")
-        if (name !== "") value = { ...extend(value, name), line }
-        continue
-      }
-      if (at("<") && value.denoted?._tag === "Path") {
-        eat("<")
-        skipType()
-        continue
-      }
-      break
-    }
-    note(value, value.line ?? peek().line)
-    return value
-  }
-
-  const callResult = (callee: Value, line: number): Value => {
-    if (callee.denoted?._tag === "RequireFactory") return { denoted: { _tag: "Requirer" }, line }
-    if (
-      callee.denoted?._tag === "Path" &&
-      (keyOf(callee.denoted.parts) === "Effect.fn" || keyOf(callee.denoted.parts) === "Effect.fnUntraced")
-    ) {
-      return { denoted: { _tag: "Path", parts: ["Effect", "fn", "call"] }, line }
-    }
-    if (callee.denoted?._tag === "Path" && keyOf(callee.denoted.parts) === "import") {
-      const specifier = lastString(line)
-      const name = specifier === undefined ? undefined : nodeModule(specifier)
-      return name === undefined ? empty : { denoted: { _tag: "Module", name }, line }
-    }
-    return empty
-  }
-
-  const reportCall = (callee: Value, args: ReadonlyArray<Value>, line: number) => {
-    const denoted = callee.denoted
-    if (denoted?._tag === "Path") {
-      const called = keyOf(denoted.parts)
-      if (called === "JSON.parse" || called === "JSON.stringify") {
-        report(line, `${called} is banned. Use Schema.fromJsonString.`)
-      } else if (denoted.parts[0] === "console") report(line, "console is banned. Use Effect.log.")
-      else if (called === "Math.random") report(line, "Math.random is banned. Use Random.")
-      else if (denoted.parts[0] === "Promise") {
-        report(line, `${called} is banned. Use Effect constructors and concurrency combinators.`)
-      } else if (called === "Date.now") report(line, "Date.now is banned. Use Clock or DateTime.")
-      else if (called === "setTimeout" || called === "setInterval") {
-        report(line, `${called} is banned. Use Effect.sleep or Schedule.`)
-      } else if (called === "crypto.randomUUID") report(line, "crypto.randomUUID is banned. Use SecureRandom.")
-      else if (called === "fetch") report(line, "fetch is banned. Use HttpClient.")
-      else if (called === "import" || called === "process.getBuiltinModule") {
-        const specifier = lastString(line)
-        if (specifier !== undefined) reportModule(line, specifier)
-      }
-    }
-    if (
-      denoted?._tag === "Path" &&
-      (keyOf(denoted.parts) === "Effect.gen" || keyOf(denoted.parts) === "Effect.fn" ||
-        keyOf(denoted.parts) === "Effect.fnUntraced" || keyOf(denoted.parts) === "Effect.fn.call")
-    ) {
-      for (const arg of args) {
-        if (arg.tryLine !== undefined) {
-          report(arg.tryLine, "try/catch inside an Effect generator is banned. Use Effect.try or Effect.catch.")
-        }
-      }
-    }
-    if (denoted?._tag === "Requirer") {
-      const specifier = lastString(line)
-      if (specifier !== undefined) reportModule(line, specifier)
-    }
-  }
-
-  const lastString = (line: number) => {
-    for (let index = cursor - 1; index >= 0; index--) {
-      const token = tokens[index] ?? eof
-      if (token.line < line - 2) return undefined
-      if (token.kind === "str") return token.text
-    }
-    return undefined
-  }
-
-  const parseObject = (scope: Scope): Value => {
-    eat("{")
-    while (!at("}") && peek().kind !== "eof") {
-      if (at("...")) {
-        eat("...")
-        const value = parseExpression(scope)
-        note(value, peek().line)
-      } else if (peek().kind === "id" || peek().kind === "str") {
-        eat()
-        if (at(":")) {
-          eat(":")
-          parseExpression(scope)
-        }
-      } else eat()
-      if (at(",")) eat(",")
-    }
-    if (at("}")) eat("}")
-    return empty
-  }
-
-  const parseParameters = (scope: Scope) => {
-    if (!at("(")) return
-    eat("(")
-    while (!at(")") && peek().kind !== "eof") {
-      if (at("...")) eat("...")
-      if (peek().kind === "id") scope.bindings.set(eat().text, { _tag: "Path", parts: ["opaque"] })
-      if (at(":")) {
-        eat(":")
-        skipType()
-      }
-      if (at("=")) {
-        eat("=")
-        parseExpression(scope)
-      }
-      if (at(",")) eat(",")
-      else break
-    }
-    if (at(")")) eat(")")
-  }
-
-  const parseBlock = (scope: Scope, generator: boolean, info?: FunctionInfo) => {
-    if (!at("{")) return
-    eat("{")
-    const inner = new Scope(scope)
-    while (!at("}") && peek().kind !== "eof") {
-      if (generator && at("try") && info !== undefined && info.tryLine === undefined) info.tryLine = peek().line
-      parseStatement(inner, generator)
-    }
-    if (at("}")) eat("}")
-  }
-
-  const parseFunction = (scope: Scope, expression: boolean): Value => {
-    const line = peek().line
-    if (at("async")) {
-      report(line, "async function is banned. Use Effect.gen or Effect.fn.")
-      eat("async")
-    }
-    if (at("function")) eat("function")
-    const generator = at("*")
-    if (generator) eat("*")
-    let name: string | undefined
-    if (!expression && peek().kind === "id") name = eat().text
-    else if (expression && peek().kind === "id" && !at("(")) name = eat().text
-    const info: FunctionInfo = {}
-    if (name !== undefined) scope.functions.set(name, info)
-    const inner = new Scope(scope)
-    parseParameters(inner)
-    if (at(":")) {
-      eat(":")
-      skipType()
-    }
-    parseBlock(inner, generator, info)
-    return generator && info.tryLine !== undefined
-      ? { tryLine: info.tryLine, line }
-      : { line }
-  }
-
-  const parseClass = (scope: Scope): Value => {
-    eat("class")
-    if (peek().kind === "id") eat()
-    if (at("extends")) {
-      eat("extends")
-      const line = peek().line
-      const name = peek().kind === "id" ? eat().text : ""
-      const local = scope.lookup(name)
-      if (local === undefined && NATIVE_ERRORS.has(name)) {
-        report(line, `extends ${name} is banned. Use Schema.TaggedError.`)
-      }
-    }
-    if (at("{")) parseBlock(new Scope(scope), false)
-    return empty
-  }
-
-  const parseBinding = (scope: Scope) => {
-    if (at("{")) {
-      const fields: Array<{ local: string; prop: string }> = []
-      eat("{")
-      while (!at("}") && peek().kind !== "eof") {
-        if (peek().kind === "id") {
-          const prop = eat().text
-          const local = at(":") ? (eat(":"), peek().kind === "id" ? eat().text : prop) : prop
-          fields.push({ local, prop })
-        } else eat()
-        if (at(",")) eat(",")
-      }
-      if (at("}")) eat("}")
-      if (at("=")) eat("=")
-      const init = parseExpression(scope)
-      for (const field of fields) {
-        if (init.denoted?._tag === "Path") {
-          scope.bindings.set(field.local, { _tag: "Path", parts: normalize([...init.denoted.parts, field.prop]) })
-        }
-      }
-      return
-    }
-    if (peek().kind !== "id") return
-    const name = eat().text
-    if (at(":")) {
-      eat(":")
-      skipType()
-    }
-    if (!at("=")) {
-      scope.bindings.set(name, { _tag: "Path", parts: ["opaque"] })
-      return
-    }
-    eat("=")
-    const init = parseExpression(scope)
-    if (init.denoted !== undefined) scope.bindings.set(name, init.denoted)
-    else scope.bindings.set(name, { _tag: "Path", parts: ["opaque"] })
-  }
-
-  const parseStatement = (scope: Scope, generator: boolean) => {
-    if (at("async") && (tokens[cursor + 1]?.text === "function" || tokens[cursor + 1]?.text === "(")) {
-      report(peek().line, "async function is banned. Use Effect.gen or Effect.fn.")
-      eat("async")
-    }
-    if (at("import")) {
-      parseImport(scope)
-      return
-    }
-    if (at("export")) {
-      eat("export")
-      if (at("default")) eat("default")
-      if (at("type")) eat("type")
-      if (at("*")) {
-        while (!at("from") && !at(";") && peek().kind !== "eof") eat()
-      }
-      if (at("{")) {
-        skipBalanced("{", "}")
-        if (at("from")) {
-          eat("from")
-          if (peek().kind === "str") reportModule(peek().line, eat().text)
-        }
-        if (at(";")) eat(";")
-        return
-      }
-    }
-    if (at("function") || (at("async") && tokens[cursor + 1]?.text === "function")) {
-      parseFunction(scope, false)
-      return
-    }
-    if (at("class")) {
-      parseClass(scope)
-      return
-    }
-    if (at("const") || at("let") || at("var")) {
-      eat()
-      parseBinding(scope)
-      if (at(";")) eat(";")
-      return
-    }
-    if (at("try")) {
-      report(peek().line, "try/catch is banned. Use Effect.try or Effect.catch.")
-      eat("try")
-      parseBlock(scope, false)
-      if (at("catch")) {
-        eat("catch")
-        if (at("(")) skipBalanced("(", ")")
-        parseBlock(scope, false)
-      }
-      if (at("finally")) {
-        eat("finally")
-        parseBlock(scope, false)
-      }
-      return
-    }
-    if (at("if") || at("while") || at("for") || at("switch") || at("catch")) {
-      eat()
-      if (at("(")) skipBalanced("(", ")")
-      if (at("{")) parseBlock(scope, generator)
-      else parseStatement(scope, generator)
-      if (at("else")) {
-        eat("else")
-        parseStatement(scope, generator)
-      }
-      return
-    }
-    if (at("return") || at("throw") || at("yield")) {
-      eat()
-      if (at("*")) eat("*")
-      if (!at(";") && !at("}")) parseExpression(scope)
-      if (at(";")) eat(";")
-      return
-    }
-    if (at("{")) {
-      parseBlock(scope, generator)
-      return
-    }
-    if (at(";")) {
-      eat(";")
-      return
-    }
-    parseExpression(scope)
-    if (at(";")) eat(";")
-  }
-
-  const parseImport = (scope: Scope) => {
-    const line = eat("import").line
-    if (at("type")) eat("type")
-    if (peek().kind === "str") {
-      reportModule(line, eat().text)
-      if (at(";")) eat(";")
-      return
-    }
-    const names: Array<{ local: string; imported: string }> = []
-    if (at("*")) {
-      eat("*")
-      if (at("as") && tokens[cursor + 1]?.kind === "id") {
-        eat("as")
-        names.push({ local: eat().text, imported: "*" })
-      }
-    } else if (at("{")) {
-      eat("{")
-      while (!at("}") && peek().kind !== "eof") {
-        if (at("type")) eat("type")
-        if (peek().kind === "id") {
-          const imported = eat().text
-          const local = at("as") ? (eat("as"), eat().text) : imported
-          names.push({ local, imported })
-        } else eat()
-        if (at(",")) eat(",")
-      }
-      if (at("}")) eat("}")
-    } else if (peek().kind === "id") names.push({ local: eat().text, imported: "default" })
-    if (at(",")) {
-      eat(",")
-      if (at("{")) skipBalanced("{", "}")
-      else if (at("*")) {
-        eat("*")
-        if (at("as")) {
-          eat("as")
-          eat()
-        }
-      }
-    }
-    if (at("from")) eat("from")
-    const specifier = peek().kind === "str" ? eat().text : ""
-    reportModule(line, specifier)
-    for (const binding of names) {
-      if ((specifier === "node:module" || specifier === "module") && binding.imported === "createRequire") {
-        scope.bindings.set(binding.local, { _tag: "RequireFactory" })
-      } else if ((specifier === "node:process" || specifier === "process") && binding.imported === "env") {
-        scope.bindings.set(binding.local, { _tag: "Path", parts: ["process", "env"] })
-      } else if (specifier === "effect" && (binding.imported === "Effect" || binding.imported === "*")) {
-        scope.bindings.set(binding.local, { _tag: "Path", parts: ["Effect"] })
-      }
-    }
-    if (at(";")) eat(";")
-  }
-
-  const root = new Scope()
-  for (const [index, token] of tokens.entries()) {
-    if (token.kind !== "id" || token.text !== "await") continue
-    const previous = tokens[index - 1]?.text
-    if (previous !== "." && previous !== "?." && tokens[index + 1]?.text !== ":") {
-      report(token.line, "await is banned. Use Effect.gen or Effect.fn.")
-    }
-  }
-  while (peek().kind !== "eof") parseStatement(root, false)
-  return problems
-}
+export const bannedEffectProblems = Effect.fn("Latitude.bannedEffectProblems")(function*(
+  source: string,
+  relative?: string
+): Effect.fn.Return<ReadonlyArray<BannedEffectProblem>> {
+  const tree = yield* visit(source, relative)
+  if (Option.isNone(tree)) return [{ line: 1, message: "Unable to parse file for banned Effect checks" }]
+  const visits = tree.value
+  const definitions = Arr.flatten(yield* Effect.forEach(visits, declarations))
+  const bindings = HashMap.fromIterable(
+    Arr.map(definitions, (item) => Tuple.make(`${item.scopes[0]?.id}:${item.id.name}`, item))
+  )
+  const tries = Arr.filter(visits, (visit) => visit.node.type === "TryStatement")
+  const captures = Arr.flatMap(
+    definitions,
+    ({ id, scopes, fields, target }) =>
+      Arr.isReadonlyArrayNonEmpty(fields) || ("_tag" in target && target._tag === "Path")
+        ? [{ node: id, scopes }] :
+        []
+  )
+  const syntax = yield* Effect.forEach(
+    Arr.appendAll(visits, captures),
+    ({ node, scopes }) => syntaxFor(node, { bindings, scopes, seen: HashSet.empty() }, tries)
+  )
+  const problems = yield* Effect.forEach(Arr.flatten(syntax), (item) => checkSyntax(source, item))
+  return Arr.dedupe(Arr.getSomes(problems))
+})
