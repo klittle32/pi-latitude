@@ -16,7 +16,7 @@ The log shows space recovery, not necessarily recall or better work. Some large 
 
 ## Live model pilot
 
-The [Astra xhigh pilot](astra-pilot.md) used half Pi's default context window. All six short synthetic sessions passed. Both Freehand arms reduced subsequent request input substantially; the non-peer arms also returned correct answers. This does not establish a quality advantage or long-session continuity.
+The [Astra xhigh pilot](astra-pilot.md) used half Pi's default context window. All six short synthetic sessions passed. Both Freehand arms reduced subsequent request input substantially; the non-peer arms also returned correct answers. A [separate stress run](astra-pilot.md#follow-up-ten-cleanups-in-one-session) retained the required facts across ten model-initiated cleanups and one deliberately rejected edit. This does not establish a quality advantage or multi-hour continuity.
 
 ## Companion evidence before model evaluation
 
