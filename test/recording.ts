@@ -1,0 +1,177 @@
+import {
+  contentText,
+  declarationsEqual as sameTool,
+  fauxAssistantMessage,
+  fauxProvider,
+  getCurrentSystemMessage,
+  InMemoryCredentialStore,
+  type Tool,
+  toToolDeclaration
+} from "@earendil-works/pi-ai"
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  type ExtensionFactory,
+  ModelRuntime,
+  SessionManager,
+  type SessionStartEvent,
+  SettingsManager,
+  type Skill
+} from "@earendil-works/pi-coding-agent"
+import { Array as Arr, Effect, FileSystem, MutableRef, Option, Schema } from "effect"
+import { vi } from "vitest"
+
+export interface Recording {
+  readonly content: string
+  readonly sections: Readonly<Record<string, string | null>>
+  readonly tools: ReadonlyArray<Tool>
+  readonly user: string
+  readonly model: string
+  readonly provider: string
+}
+
+export const declarationsEqual = Arr.makeEquivalence(sameTool)
+
+// Never include Pi exceptions, paths, transcript text or request data in test diagnostics.
+class RecordingError extends Schema.TaggedError<RecordingError, { readonly brand: unique symbol }>()("RecordingError", {
+  phase: Schema.String
+}) {}
+
+export const openRecording = Effect.fn("openRecording")(function*(options: {
+  readonly systemPrompt?: string | undefined
+  readonly appendSystemPrompt?: ReadonlyArray<string> | undefined
+  readonly extensionFactories?: ReadonlyArray<ExtensionFactory> | undefined
+  readonly agentsFiles?: ReadonlyArray<{ path: string; content: string }> | undefined
+  readonly skills?: ReadonlyArray<Skill> | undefined
+  readonly tools?: ReadonlyArray<string> | undefined
+  readonly sessionStartEvent?: SessionStartEvent | undefined
+  readonly expectedStartupError?: string | undefined
+} = {}) {
+  const fs = yield* FileSystem.FileSystem
+  const cwd = yield* fs.makeTempDirectoryScoped()
+  const agentDir = yield* fs.makeTempDirectoryScoped()
+
+  // Isolated Vitest workers, sequential tests only. Even with noSkills, Pi enumerates
+  // HOME/.agents. Scope stubs per call so paired recordings never share a home.
+  const pi = <A>(phase: string, run: () => Promise<A>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() =>
+        vi.stubEnv("HOME", agentDir).stubEnv("PI_CODING_AGENT_DIR", agentDir).stubEnv("PI_OFFLINE", "1")
+      ),
+      () => Effect.tryPromise({ try: run, catch: () => new RecordingError({ phase }) }),
+      () => Effect.sync(() => vi.unstubAllEnvs())
+    )
+
+  const settingsManager = SettingsManager.inMemory({ retry: { enabled: false } })
+  const resourceLoader = new DefaultResourceLoader({
+    cwd,
+    agentDir,
+    settingsManager,
+    noExtensions: true,
+    noSkills: true,
+    noContextFiles: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    extensionFactories: [...options.extensionFactories ?? []],
+    skillsOverride: () => ({ skills: [...options.skills ?? []], diagnostics: [] }),
+    agentsFilesOverride: () => ({ agentsFiles: [...options.agentsFiles ?? []] }),
+    ...(options.systemPrompt === undefined ? {} : { systemPrompt: options.systemPrompt }),
+    appendSystemPrompt: [...options.appendSystemPrompt ?? []]
+  })
+  yield* pi("load", () => resourceLoader.reload())
+  const faux = fauxProvider({ api: "faux" })
+  const model = faux.getModel()
+  const modelRuntime = yield* Effect.acquireRelease(
+    pi("models", () => ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      modelsPath: null,
+      refreshOnCreate: false,
+      allowModelNetwork: false
+    })),
+    (runtime) => Effect.orDie(pi("dispose models", () => runtime.dispose()))
+  )
+  const { session } = yield* Effect.acquireRelease(
+    pi("session", () => {
+      modelRuntime.registerNativeProvider(faux.provider)
+      return createAgentSession({
+        cwd,
+        agentDir,
+        sessionManager: SessionManager.inMemory(cwd),
+        settingsManager,
+        resourceLoader,
+        modelRuntime,
+        model,
+        tools: [...options.tools ?? ["read", "grep"]],
+        ...(options.sessionStartEvent === undefined ? {} : { sessionStartEvent: options.sessionStartEvent })
+      })
+    }),
+    ({ session }) => Effect.sync(() => session.dispose())
+  )
+  // Pi callbacks are synchronous. Keep only counts/booleans and the current projection.
+  const expected = MutableRef.make(options.expectedStartupError)
+  const failed = MutableRef.make(false)
+  const check = Effect.suspend(() => {
+    if (
+      resourceLoader.getExtensions().errors.length !== 0 || MutableRef.get(failed) ||
+      MutableRef.get(expected) !== undefined
+    ) {
+      return Effect.fail(new RecordingError({ phase: "extensions" }))
+    }
+    if (
+      session.model?.provider !== model.provider || session.model.id !== model.id || session.model.api !== model.api
+    ) {
+      return Effect.fail(new RecordingError({ phase: "unexpected model" }))
+    }
+    return Effect.void
+  })
+  yield* Effect.addFinalizer(() => Effect.orDie(Effect.gen(function*() {
+    yield* pi("abort", () => session.abort())
+    yield* pi("shutdown", () => session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }))
+    yield* check
+  })))
+  yield* pi("bind", () => session.bindExtensions({
+    mode: "print",
+    onError: ({ event, error }) => {
+      if (event === "session_start" && error === MutableRef.get(expected)) MutableRef.set(expected, undefined)
+      else MutableRef.set(failed, true)
+    }
+  }))
+  yield* check
+
+  const prompt = Effect.fn("recordPrompt")(function*(text: string) {
+    yield* check
+    const captured = MutableRef.make(Option.none<Recording>())
+    const previous = faux.state.callCount
+    // Capture at the actual provider, not in before_agent_start or session.systemPrompt.
+    // Pi replays later system messages as section and tool deltas on repeated turns.
+    faux.setResponses([({ messages }, _options, _state, requestModel) => {
+      const system = getCurrentSystemMessage(messages)
+      const user = Arr.findLast(messages, (message) => message.role === "user")
+      if (system !== undefined && Option.isSome(user)) {
+        MutableRef.set(
+          captured,
+          Option.some({
+            content: contentText(system.content),
+            sections: system.sections ?? {},
+            tools: Arr.map(system.toolsAdded ?? [], toToolDeclaration),
+            user: contentText(user.value.content),
+            model: requestModel.id,
+            provider: requestModel.provider
+          })
+        )
+      }
+      return fauxAssistantMessage("recorded", { timestamp: 1 })
+    }])
+    yield* pi("prompt", () => session.prompt(text))
+    yield* check
+    const request = MutableRef.get(captured)
+    if (
+      Option.isNone(request) || faux.state.callCount !== previous + 1 || session.getLastAssistantText() !== "recorded"
+    ) {
+      return yield* new RecordingError({ phase: "provider response" })
+    }
+    return request.value
+  })
+  const reload = Effect.andThen(pi("reload", () => session.reload()), check)
+  return { cwd, agentDir, session, prompt, reload, inPiHome: pi }
+})
