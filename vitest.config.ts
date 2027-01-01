@@ -5,7 +5,7 @@ export default defineConfig(({ mode }) => ({
   envDir: false,
   test: {
     // Bound simultaneous Pi loaders; several SDK suites also build multiple sessions.
-    maxWorkers: 4,
+    maxWorkers: 2,
     include: mode === "install" ? ["test/install.smoke.ts"] : ["test/**/*.test.ts"],
     // Registering even a faux provider refreshes Pi's built-in auth availability in
     // the background. Vitest normally merges the entire parent environment. Replace
