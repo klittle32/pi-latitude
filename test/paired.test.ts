@@ -17,7 +17,12 @@ const peer = "Keep leading zeros.  \n"
 const skillFile = "/fixture/skills/parts/SKILL.md"
 const meter = "The resource meter reports your context consumption, token usage, cost and elapsed time.\n\n"
 
-type Arm = "manual" | "Latitude first" | "Freehand first" | "absent" | "unknown"
+// Even a plausible current session path and meter prefix do not establish capability.
+const sparse = (id: string) => `Automatic context compaction is disabled. You own your context window.
+Your live conversation transcript is mirrored at: /fixture/pi-freehand-memory-${id}/transcript.json
+- A \`[freehand]\` resource meter is appended to tool outputs only when enabled; currently disabled.`
+
+type Arm = "manual" | "Latitude first" | "Freehand first" | "absent" | "unknown" | "stale"
 
 // Match the CLI parser + resource loader control. The manual arm alone puts the policy
 // in a separate AGENTS file. All inputs and both extensions are local, with no session file.
@@ -40,7 +45,8 @@ const openArm = Effect.fnUntraced(function*(arm: Arm, options: {
     "Latitude first": [latitude, freehand],
     "Freehand first": [freehand, latitude],
     absent: [latitude],
-    unknown: [latitude]
+    unknown: [latitude],
+    stale: [latitude, freehand]
   }[arm]
   const manual = arm === "manual"
   const args = parseArgs(["--append-system-prompt", addendum, ...(manual ? ["--system-prompt", promptFile] : [])])
@@ -78,9 +84,13 @@ const openArm = Effect.fnUntraced(function*(arm: Arm, options: {
     resumeEntries: options.resume,
     sessionStartEvent: options.resume === undefined ? undefined : { type: "session_start", reason: "resume" },
     extensionFactories: [(pi) => {
-      pi.on("before_agent_start", ({ systemPromptOptions }) => {
-        systemPromptOptions.sections.parts = peer
-        if (arm === "unknown") systemPromptOptions.sections.freehand = "Unrecognized contribution."
+      pi.on("before_agent_start", ({ systemPromptOptions: { sections } }, ctx) => {
+        sections.parts = peer
+        const id = ctx.sessionManager.getSessionId()
+        if (arm === "unknown") sections.freehand = sparse(id)
+        if (arm === "stale" && sections.freehand !== undefined) {
+          sections.freehand = String.replace(sections.freehand, id, "previous-session")
+        }
       })
     }]
   })
@@ -92,7 +102,8 @@ const openArm = Effect.fnUntraced(function*(arm: Arm, options: {
     )
   }
   const transcript = path.join(agentDir, `pi-freehand-memory-${session.sessionId}`, "transcript.json")
-  const turn = Effect.fnUntraced(function*(user: string, active: boolean) {
+  const turn = Effect.fnUntraced(function*(user: string, active: boolean, tools?: Array<string>) {
+    if (tools !== undefined) session.setActiveToolsByName(tools)
     const loaded = Array.take(session.extensionRunner.getExtensionPaths(), paths.length)
     assert.isTrue(Equal.equals(loaded, paths), "unexpected extension order")
     const request = yield* fixture.prompt(user)
@@ -112,14 +123,18 @@ const openArm = Effect.fnUntraced(function*(arm: Arm, options: {
     )
     if (active) assert.isTrue(String.includes(sections.freehand ?? "", transcript), "missing current peer path")
     else if (arm === "unknown") {
-      assert.isTrue(sections.freehand === "<freehand>\nUnrecognized contribution.\n</freehand>")
+      assert.isTrue(sections.freehand === `<freehand>\n${sparse(session.sessionId)}\n</freehand>`)
+    } else if (arm === "stale") {
+      assert.isTrue(
+        String.includes(sections.freehand ?? "", String.replace(transcript, session.sessionId, "previous-session"))
+      )
     } else assert.isTrue(sections.freehand === undefined, "stale peer contribution")
 
     const durable = getCurrentSystemMessage(session.sessionManager.buildSessionContext().messages)
     assert.isTrue(durable?.sections?.preamble === (manual ? reference : safe), "durable preamble mismatch")
     assert.isTrue(durable?.sections?.latitude_policy === undefined, "request policy leaked into history")
     assert.isTrue(declarationsEqual(request.tools, durable?.toolsAdded ?? []))
-    assert.deepStrictEqual(Array.map(request.tools, (tool) => tool.name), ["read", "grep"])
+    assert.deepStrictEqual(Array.map(request.tools, (tool) => tool.name), tools ?? ["read", "grep"])
     assert.isTrue(session.sessionFile === undefined)
     assert.isTrue(
       Array.every(
@@ -148,17 +163,19 @@ layer(NodeServices.layer)("Latitude and real Freehand", (it) => {
       Effect.gen(function*() {
         const manual = yield* openArm("manual")
         const companion = yield* openArm(order)
-        const compare = Effect.fnUntraced(function*(left: typeof manual, right: typeof companion, user: string) {
-          const baseline = yield* left.turn(user, true)
-          const actual = yield* right.turn(user, true)
-          assert.isTrue(Equal.equals(baseline.shared, actual.shared), "shared provider sections changed")
-          assert.isTrue(declarationsEqual(baseline.tools, actual.tools), "tool declarations changed")
-        })
+        const compare = Effect.fnUntraced(
+          function*(left: typeof manual, right: typeof companion, user: string, tools?: Array<string>) {
+            const baseline = yield* left.turn(user, true, tools)
+            const actual = yield* right.turn(user, true, tools)
+            assert.isTrue(Equal.equals(baseline.shared, actual.shared), "shared provider sections changed")
+            assert.isTrue(declarationsEqual(baseline.tools, actual.tools), "tool declarations changed")
+          }
+        )
         yield* compare(manual, companion, "First synthetic order.")
-        yield* compare(manual, companion, "Repeat synthetic order.")
+        yield* compare(manual, companion, "Repeat synthetic order.", ["read"])
         yield* manual.reload
         yield* companion.reload
-        yield* compare(manual, companion, "After active reload.")
+        yield* compare(manual, companion, "After active reload.", ["read", "grep"])
         const resume = companion.session.sessionManager.getEntries()
         companion.session.extensionRunner.setFlagValue("freehand-off", true)
         yield* companion.reload
@@ -180,13 +197,13 @@ layer(NodeServices.layer)("Latitude and real Freehand", (it) => {
       }
     }))
 
-  it.effect("ignores project lookalikes and unrecognized sections", () =>
-    Effect.gen(function*() {
-      for (const state of ["absent", "unknown"] as const) {
+  for (const state of ["absent", "unknown", "stale"] as const) {
+    it.effect(`${state} Freehand signal: no meter claim or policy`, () =>
+      Effect.gen(function*() {
         const fixture = yield* openArm(state)
         yield* fixture.turn("No confirmed meter.", false)
-      }
-    }))
+      }))
+  }
 
   it.effect("Freehand appends its meter to a synthetic read result only while enabled", () =>
     Effect.gen(function*() {
