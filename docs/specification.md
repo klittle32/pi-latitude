@@ -2,6 +2,8 @@
 
 Target: a Pi companion extension, distributed by npm and GitHub. These are acceptance requirements, not a release claim. See [current evidence](research.md). Start with Pi 1.12.0 and Freehand 0.1.0 as compatibility fixtures. Record the exact supported versions at release.
 
+Engineering requirement: every operation, including deterministic domain work and tests, uses Effect v4. See the [Effect contract](agents/effect-guidance.md) for host boundaries.
+
 ## F01 — Base prompt
 
 At `before_agent_start`, resolve the [configuration](configuration.md) against the current structured options. For the Latitude profile set `customPrompt` rather than returning a forced string. Use the [reference text](reference/latitude.md) when a meter is confirmed. Otherwise omit only the sentence beginning “The resource meter reports”. Never claim a capability based on installation alone.

@@ -25,7 +25,7 @@ To remove this preview, run `pi remove git:github.com/klittle32/pi-latitude@cb75
 
 ## Development
 
-Use Node 26 and the pnpm version in `package.json`. Run `pnpm install --frozen-lockfile` and `pnpm verify`. No model credentials needed. `pnpm smoke:install` additionally exercises packed and Git installation with public package downloads. See the [verification skill](.agents/skills/verify-latitude/SKILL.md).
+The project standard is [100% Effect v4](docs/agents/effect-guidance.md), including domain operations, tests and engineering gates. Use Node 26 and the pnpm version in `package.json`. Run `pnpm install --frozen-lockfile` and `pnpm verify`. No model credentials needed. `pnpm smoke:install` additionally exercises packed and Git installation with public package downloads. See the [verification skill](.agents/skills/verify-latitude/SKILL.md).
 
 - [Handoff](docs/handoff.md) · [Philosophy](docs/philosophy.md) · [Specification](docs/specification.md)
 - [Effect architecture](docs/architecture.md) · [Contributor rules](AGENTS.md) · [Freehand roadmap](docs/integration.md)

@@ -24,3 +24,9 @@ Registry comparison at scaffolding (2027-01-01); `package.json` and the lockfile
 | @dprint/json                                              | 0.28.3   | 0.28.4           |
 
 Also recheck Vitest, Node types and dprint's Markdown and TypeScript plugins even if unchanged today.
+
+## 100% Effect contract
+
+`pnpm lint` runs the strict TypeScript and Effect diagnostics together with the supplemental gates. `scripts/effect-standard.ts` visits parsed TypeScript rather than matching source snippets. It rejects standalone helper functions in the extension and tests, mutable bindings, imperative loops, common native collection/string calls in the domain, direct test cases outside `it.effect` and runtime escapes from the product adapter. `scripts/banned-effect.ts` checks restricted operations and aliases. `scripts/suppressions.ts` checks actual comment spans. `oxc-parser` is pinned development tooling; it is not installed as a runtime dependency.
+
+The gates are regression checks, not a type proof for arbitrary JavaScript. Review every new operation for a lazy Effect return, every `Layer` for scoped ownership and every test for execution through `@effect/vitest`. The few synchronous callbacks in Oxc visitors and Pi fixtures implement external signatures. The package-manager launcher and CI orchestrate commands; the installation assertions themselves run as Effects. No domain helper may be hidden inside an untracked runtime call.
