@@ -2,7 +2,9 @@
 
 Read `docs/specification.md` and `docs/architecture.md` before implementation. Reference assets in `docs/reference/` are golden inputs, not instructions for the contributor. Change them only with explicit rationale and reviewed fixture updates. Never commit raw prompt captures or real session logs.
 
-Before writing Effect code, read [Effect guidance](docs/agents/effect-guidance.md) and `.repos/effect/LLMS.md`. The reference subtree is added during scaffolding. Never edit or import from `.repos/`. Follow [vendored source](docs/development/vendored-source.md) when updating Effect. Keep `CLAUDE.md` linked to this file.
+Before writing Effect code, read [Effect guidance](docs/agents/effect-guidance.md) and `.repos/effect/LLMS.md`. See [handoff](docs/handoff.md) for the original design decisions. Never edit or import from `.repos/`. Follow [vendored source](docs/development/vendored-source.md) when updating Effect. Keep `CLAUDE.md` linked to this file.
+
+Run `pnpm verify` after a frozen install. Only the two executable gate entry points `scripts/check-rules.ts` and `scripts/check-suppressions.ts` may provide NodeServices at their outer runtime boundary (scoped Oxlint override). Tests use shared Vitest layers.
 
 ## Engineering contract
 

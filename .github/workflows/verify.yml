@@ -1,0 +1,29 @@
+name: Verify
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm verify
+      - name: Check package boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/latitude-pack"
+          pnpm pack --pack-destination "$RUNNER_TEMP/latitude-pack"
+          tar -tzf "$RUNNER_TEMP"/latitude-pack/*.tgz > "$RUNNER_TEMP/files"
+          for file in src/index.ts docs/reference/latitude.md docs/reference/context-management.md; do
+            grep -Fx "package/$file" "$RUNNER_TEMP/files"
+          done
+          if grep -E '^package/(\.repos|\.agents|test|scripts|node_modules)/' "$RUNNER_TEMP/files"; then exit 1; fi

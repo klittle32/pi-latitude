@@ -1,0 +1,8 @@
+packages:
+  - '!**/.repos/**'
+minimumReleaseAgeExclude:
+  - '@dprint/json@0.28.4'
+packageImportMethod: copy
+allowBuilds:
+  dprint: true
+  protobufjs: false
