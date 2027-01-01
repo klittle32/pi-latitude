@@ -16,8 +16,8 @@ const Preset = Schema.fromJsonString(Schema.Struct({ rules: Schema.Record(Schema
  * One key for the three spellings of a rule: `effecttsgo/global-json` in oxlint, `globalJson` in
  * `tsconfig.json`, `globalJson:off` in an `@effect-diagnostics` comment.
  */
-export const ruleKey = (name: string): string =>
-  pipe(
+export const ruleKey = Effect.fn("ruleKey")(function*(name: string) {
+  return pipe(
     name,
     Str.split(":"),
     Arr.headNonEmpty,
@@ -25,6 +25,7 @@ export const ruleKey = (name: string): string =>
     Str.replaceAll("-", ""),
     Str.toLowerCase
   )
+})
 
 /** Rule names without the plugin prefix, for example `global-json`. */
 export const nativeRules = Effect.fn("nativeRules")(function*(root: string) {

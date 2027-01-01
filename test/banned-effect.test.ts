@@ -1,10 +1,15 @@
 import { assert, describe, it } from "@effect/vitest"
-import { Array as Arr, pipe } from "effect"
+import { Array as Arr, Effect, pipe } from "effect"
 import { bannedEffectProblems as problemsFor } from "../scripts/banned-effect.ts"
 
+const messagesFor = Effect.fn("messagesFor")(function*(source: string) {
+  return pipe(yield* problemsFor(source), Arr.map((problem) => problem.message), Arr.join("\n"))
+})
+
 describe("banned Effect slips", () => {
-  it("reports aliased, bracket, and globalThis spellings", () => {
-    const source = `
+  it.effect("reports aliased, bracket, and globalThis spellings", () =>
+    Effect.gen(function*() {
+      const messages = yield* messagesFor(`
       const { parse, stringify } = JSON
       const { log } = console
       const { random } = Math
@@ -24,10 +29,8 @@ describe("banned Effect slips", () => {
       export const made = () => new Date()
       export class LettaFailed extends TypeError {}
       export const Boom = class extends Error {}
-    `
-    const messages = pipe(problemsFor(source), Arr.map((problem) => problem.message), Arr.join("\n"))
-    for (
-      const needle of [
+    `)
+      Arr.forEach([
         "JSON.parse",
         "JSON.stringify",
         "console",
@@ -41,14 +44,12 @@ describe("banned Effect slips", () => {
         "Date",
         "TypeError",
         "Error"
-      ]
-    ) {
-      assert.include(messages, needle)
-    }
-  })
+      ], (needle) => assert.include(messages, needle))
+    }))
 
-  it("reports dynamic Node loads and a generator passed to Effect.gen", () => {
-    const source = `
+  it.effect("reports dynamic Node loads and a generator passed to Effect.gen", () =>
+    Effect.gen(function*() {
+      const messages = yield* messagesFor(`
       import { createRequire } from "node:module"
       import { env } from "node:process"
       const req = createRequire(import.meta.url)
@@ -67,35 +68,54 @@ describe("banned Effect slips", () => {
         }
       }
       export const settings = Effect.gen(readSettings)
-    `
-    const messages = pipe(problemsFor(source), Arr.map((problem) => problem.message), Arr.join("\n"))
-    assert.include(messages, "node:fs")
-    assert.include(messages, "node:http")
-    assert.include(messages, "node:child_process")
-    assert.include(messages, "process.env")
-    assert.include(messages, "try/catch")
-  })
+    `)
+      assert.include(messages, "node:fs")
+      assert.include(messages, "node:http")
+      assert.include(messages, "node:child_process")
+      assert.include(messages, "process.env")
+      assert.include(messages, "try/catch inside an Effect generator")
+    }))
 
-  it("rejects direct and aliased Promise calls but permits a host bridge", () => {
-    for (const sample of [
-      "export const value = Promise.resolve(1)",
-      "const P = globalThis.Promise; export const wait = P[\"all\"]([])",
-      "const { race: first } = Promise; export const wait = first([])"
-    ]) {
-      assert.isNotEmpty(problemsFor(sample), sample)
-    }
-    assert.deepStrictEqual(problemsFor("export const run = Effect.promise(() => host.run())"), [])
-  })
+  it.effect.each([
+    "export const value = Promise.resolve(1)",
+    "const P = globalThis.Promise; export const wait = P[\"all\"]([])",
+    "const { race: first } = Promise; export const wait = first([])"
+  ])("rejects direct and aliased Promise calls %#", (sample) =>
+    Effect.gen(function*() {
+      assert.isNotEmpty(yield* problemsFor(sample), sample)
+    }))
 
-  it("rejects top-level await and ordinary exception control flow", () => {
-    assert.isNotEmpty(problemsFor("export const value = await host.run()"))
-    assert.isNotEmpty(problemsFor("export const nested = [await host.run()]"))
-    assert.deepStrictEqual(problemsFor("export const content = \"await\"; export const run = Fiber.await(fiber)"), [])
-    assert.isNotEmpty(problemsFor("export function run() { try { work() } catch { recover() } }"))
-  })
+  it.effect("permits a host bridge", () =>
+    Effect.gen(function*() {
+      assert.deepStrictEqual(yield* problemsFor("export const run = Effect.promise(() => host.run())"), [])
+    }))
 
-  it("rejects direct environment capture and Node HTTP imports", () => {
-    assert.isNotEmpty(problemsFor("export const host = { env: process.env }"))
-    assert.isNotEmpty(problemsFor("import { createServer } from \"node:http\""))
-  })
+  it.effect("rejects top-level await and ordinary exception control flow", () =>
+    Effect.gen(function*() {
+      assert.isNotEmpty(yield* problemsFor("export const value = await host.run()"))
+      assert.isNotEmpty(yield* problemsFor("export const nested = [await host.run()]"))
+      assert.deepStrictEqual(
+        yield* problemsFor("export const content = \"await\"; export const run = Fiber.await(fiber)"),
+        []
+      )
+      assert.isNotEmpty(yield* problemsFor("export function run() { try { work() } catch { recover() } }"))
+    }))
+
+  it.effect("rejects direct environment capture and Node HTTP imports", () =>
+    Effect.gen(function*() {
+      assert.isNotEmpty(yield* problemsFor("export const host = { env: process.env }"))
+      assert.isNotEmpty(yield* problemsFor("import { createServer } from \"node:http\""))
+    }))
+
+  it.effect("rechecks independently and deduplicates only identical diagnostics on the same line", () =>
+    Effect.gen(function*() {
+      const check = problemsFor("Date.now(); Date.now(); Math.random()\nDate.now()")
+      const expected = [
+        { line: 1, message: "Date.now is banned. Use Clock or DateTime." },
+        { line: 1, message: "Math.random is banned. Use Random." },
+        { line: 2, message: "Date.now is banned. Use Clock or DateTime." }
+      ]
+      assert.deepStrictEqual(yield* check, expected)
+      assert.deepStrictEqual(yield* check, expected)
+    }))
 })
