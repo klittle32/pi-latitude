@@ -158,6 +158,33 @@ const openArm = Effect.fnUntraced(function*(arm: Arm, options: {
 })
 
 layer(NodeServices.layer)("Latitude and real Freehand", (it) => {
+  it.effect("a request-only preamble override does not change the turn's selected base", () =>
+    Effect.gen(function*() {
+      const { session, prompt, inPiHome } = yield* openArm("Latitude first")
+      const original = yield* prompt("Check per-request ownership.")
+      assert.isString(original.sections.latitude_policy)
+      const history = session.sessionManager.buildSessionContext().messages
+      const override = Array.map(
+        history,
+        (message) =>
+          message.role === "system" && message.sections?.preamble !== undefined ?
+            { ...message, sections: { ...message.sections, preamble: "Temporary peer base" } } :
+            message
+      )
+      // Exercise the real request hook twice without another before_agent_start.
+      const replay = (messages: typeof history) =>
+        inPiHome("context", () => session.extensionRunner.emitContext(messages))
+      const changed = getCurrentSystemMessage(yield* replay(override))
+      assert.isTrue(changed?.sections?.preamble === "Temporary peer base")
+      assert.isUndefined(changed?.sections?.latitude_policy)
+      const restored = getCurrentSystemMessage(yield* replay(history))
+      assert.isTrue(restored?.sections?.preamble === original.sections.preamble, "base was not restored")
+      assert.isTrue(
+        restored?.sections?.latitude_policy === original.sections.latitude_policy,
+        "policy was not restored"
+      )
+    }))
+
   for (const order of ["Latitude first", "Freehand first"] as const) {
     it.effect(`${order}: matches manual first, repeat and resume; no stale claims after disable`, () =>
       Effect.gen(function*() {

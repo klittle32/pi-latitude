@@ -36,8 +36,13 @@ export class Assets extends Context.Service<Assets, {
   )
 }
 
-export class Status extends Context.Service<Status, Ref.Ref<Run>>()("pi-latitude/runtime/Status") {
-  static readonly layer = Layer.effect(Status, Ref.make(pending))
+// A peer can override one request without changing the selection for the turn.
+export const turnStatus = (selected: Run["base"]) => ({ selected, run: { ...pending, base: selected } })
+
+export class Status
+  extends Context.Service<Status, Ref.Ref<ReturnType<typeof turnStatus>>>()("pi-latitude/runtime/Status")
+{
+  static readonly layer = Layer.effect(Status, Ref.make(turnStatus("pending")))
 }
 
 // One owner per extension instance, including SDK hosts that bind the same instance again.

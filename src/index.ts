@@ -4,9 +4,9 @@ import * as NodePath from "@effect/platform-node/NodePath"
 import { Effect, Layer, Ref, Schema } from "effect"
 import { select } from "./config.ts"
 import { inspect } from "./inspection.ts"
-import { pending, project } from "./projection.ts"
+import { project } from "./projection.ts"
 import { baseText, selectBase } from "./prompt.ts"
-import { Assets, makeLifetime, type StartupError, Status } from "./runtime.ts"
+import { Assets, makeLifetime, type StartupError, Status, turnStatus } from "./runtime.ts"
 
 class InvalidProfile extends Schema.TaggedError<InvalidProfile, { readonly brand: unique symbol }>()(
   "InvalidProfile",
@@ -31,7 +31,7 @@ export const makeLatitude = (assets: Layer.Layer<Assets, StartupError>): Extensi
     handler: (args, ctx) => Effect.runPromise(Effect.gen(function*() {
       const choice = yield* selection
       const message = yield* lifetime.use(Effect.gen(function*() {
-        const run = yield* Ref.get(yield* Status)
+        const { run } = yield* Ref.get(yield* Status)
         return inspect(args, choice, { run, assets: yield* Assets })
       }))
       ctx.ui.notify(message ?? inspect(args, choice), "info")
@@ -52,19 +52,21 @@ export const makeLatitude = (assets: Layer.Layer<Assets, StartupError>): Extensi
         const assets = yield* Assets
         const status = yield* Status
         const choice = yield* selection
-        if (choice._tag !== "Enabled") return yield* Ref.set(status, pending)
+        if (choice._tag !== "Enabled") return yield* Ref.set(status, turnStatus("pending"))
         const base = selectBase(options, choice.profile)
         if (base === "latitude") options.customPrompt = baseText(assets.prompt, false)
-        return yield* Ref.set(status, { ...pending, base })
+        return yield* Ref.set(status, turnStatus(base))
       })))
   )
   pi.on("context_with_system", ({ messages }, ctx) =>
     Effect.runPromise(lifetime.use(Effect.gen(function*() {
       const status = yield* Status
-      const { base } = yield* Ref.get(status)
-      const plan = project(messages, ctx.sessionManager.getSessionId(), base, yield* Assets)
-      yield* Ref.set(status, plan.status)
-      return plan.result
+      const assets = yield* Assets
+      const sessionId = ctx.sessionManager.getSessionId()
+      return yield* Ref.modify(status, ({ selected }) => {
+        const plan = project(messages, sessionId, selected, assets)
+        return [plan.result, { selected, run: plan.status }]
+      })
     }))))
 }
 
