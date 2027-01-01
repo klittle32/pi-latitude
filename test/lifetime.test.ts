@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest"
-import { Array, Deferred, Effect, Exit, Fiber, Layer, Number, Ref } from "effect"
+import { Array, Deferred, Effect, Exit, Fiber, Layer, Number, Option, Ref } from "effect"
 import { Assets, makeLifetime } from "../src/runtime.ts"
 
 const barrier = Effect.gen(function*() {
@@ -47,11 +47,11 @@ describe("ManagedRuntime ownership", () => {
       yield* Fiber.interrupt(starting)
       assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(starting)))
       assert.deepStrictEqual(yield* lifetime.released, [1])
-      assert.isUndefined(yield* lifetime.prompt)
+      assert.isTrue(Option.isNone(yield* lifetime.prompt))
 
       yield* build.resume
       yield* lifetime.start
-      assert.strictEqual(yield* lifetime.prompt, "build 2")
+      assert.deepStrictEqual(yield* lifetime.prompt, Option.some("build 2"))
       assert.deepStrictEqual(yield* lifetime.released, [1])
       yield* lifetime.shutdown
       yield* lifetime.shutdown
@@ -68,10 +68,10 @@ describe("ManagedRuntime ownership", () => {
       const closing = yield* Effect.forkChild(lifetime.shutdown, { startImmediately: true })
       assert.deepStrictEqual(yield* lifetime.released, [])
       yield* action.resume
-      assert.strictEqual((yield* Fiber.join(using))?.prompt, "build 1")
+      assert.deepStrictEqual(Option.map(yield* Fiber.join(using), (assets) => assets.prompt), Option.some("build 1"))
       yield* Fiber.join(closing)
       assert.deepStrictEqual(yield* lifetime.released, [1])
-      assert.isUndefined(yield* lifetime.prompt)
+      assert.isTrue(Option.isNone(yield* lifetime.prompt))
     }))
 
   it.effect("finishes disposal exactly once despite interruption and overlapping shutdown", () =>
@@ -93,6 +93,6 @@ describe("ManagedRuntime ownership", () => {
       assert.isFalse(early)
       assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(closing)))
       assert.deepStrictEqual(yield* lifetime.released, [1])
-      assert.isUndefined(yield* lifetime.prompt)
+      assert.isTrue(Option.isNone(yield* lifetime.prompt))
     }))
 })
